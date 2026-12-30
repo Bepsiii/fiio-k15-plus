@@ -365,26 +365,75 @@ fn best_session(mgr: &SmtcManager) -> Option<SmtcSession> {
     mgr.GetCurrentSession().ok()
 }
 
-fn thumb_to_jpeg240(thumb: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
+fn fnv1a_64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn read_thumb_bytes(thumb: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
     let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
-    let size = stream.Size().ok()? as u32;
-    if size == 0 || size > 10 * 1024 * 1024 {
+    let total = stream.Size().ok()? as usize;
+    if total == 0 || total > 10 * 1024 * 1024 {
         return None;
     }
     let input = stream.GetInputStreamAt(0).ok()?;
     let reader = DataReader::CreateDataReader(&input).ok()?;
-    let loaded = reader.LoadAsync(size).ok()?.get().ok()? as usize;
-    if loaded == 0 {
+    let mut raw = Vec::with_capacity(total);
+    while raw.len() < total {
+        let remain = (total - raw.len()).min(65536) as u32;
+        let got = reader.LoadAsync(remain).ok()?.get().ok()? as usize;
+        if got == 0 {
+            break;
+        }
+        let start = raw.len();
+        raw.resize(start + got, 0);
+        reader.ReadBytes(&mut raw[start..]).ok()?;
+    }
+    if raw.is_empty() { None } else { Some(raw) }
+}
+
+fn encode_thumb_jpeg240(raw: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(raw).ok()?;
+    let rgb = img.to_rgb8();
+    let (w, h) = (rgb.width(), rgb.height());
+    if w == 0 || h == 0 {
         return None;
     }
-    let mut raw = vec![0u8; loaded];
-    reader.ReadBytes(&mut raw).ok()?;
 
-    let img = image::load_from_memory(&raw).ok()?;
-    let (w, h) = (img.width(), img.height());
-    let side = w.min(h);
-    let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
-    let resized = cropped.resize_exact(240, 240, FilterType::Triangle).to_rgb8();
+    // Trim top/bottom pure-black letterbox bars (e.g. YouTube 480x360 hqdefault thumbnails)
+    let mut y0 = 0u32;
+    let mut y1 = h;
+    let max_trim = h / 4;
+    let is_dark_row = |y: u32| -> bool {
+        let step = (w / 24).max(1);
+        let mut x = 0;
+        while x < w {
+            let p = rgb.get_pixel(x, y).0;
+            if p[0] > 14 || p[1] > 14 || p[2] > 14 {
+                return false;
+            }
+            x += step;
+        }
+        true
+    };
+    while y0 < max_trim && is_dark_row(y0) {
+        y0 += 1;
+    }
+    while y1 > h - max_trim && y1 > y0 + 16 && is_dark_row(y1 - 1) {
+        y1 -= 1;
+    }
+    let ch = y1 - y0;
+
+    // Center-crop to square and resize cleanly to 240x240 Baseline JPEG
+    let side = w.min(ch);
+    let cx = (w - side) / 2;
+    let cy = y0 + (ch - side) / 2;
+    let cropped = image::imageops::crop_imm(&rgb, cx, cy, side, side).to_image();
+    let resized = image::imageops::resize(&cropped, 240, 240, FilterType::Triangle);
 
     let mut out = Vec::with_capacity(24 * 1024);
     let mut enc = JpegEncoder::new_with_quality(Cursor::new(&mut out), 82);
@@ -546,6 +595,9 @@ fn main() {
         let mut last_state = String::new();
         let mut last_meta_key = String::new();
         let mut last_track_key = String::new();
+        let mut last_thumb_hash: u64 = 0;
+        let mut track_changed_at = Instant::now();
+        let mut cover_cleared = true;
         let mut last_pos_ms: i64 = -1;
         let mut last_pos_at = Instant::now();
         let mut last_ping = Instant::now();
@@ -643,17 +695,34 @@ fn main() {
                         last_state = st_str.to_string();
                     }
 
-                    if track_key != last_track_key && !title.is_empty() {
+                    if track_key != last_track_key {
                         last_track_key = track_key;
-                        if let Some(jpg) = props.Thumbnail().ok().and_then(|t| thumb_to_jpeg240(&t)) {
-                            if send_line(&mut stream, &format!("COVER {}", jpg.len())).is_err()
-                                || stream.write_all(&jpg).is_err()
-                                || stream.flush().is_err()
-                            {
+                        track_changed_at = Instant::now();
+                    }
+
+                    // Always check thumbnail content hash so late-arriving Chrome/YouTube
+                    // artwork updates immediately even after Title was already sent!
+                    if !title.is_empty() {
+                        if let Some(raw) = props.Thumbnail().ok().and_then(|t| read_thumb_bytes(&t)) {
+                            let h = fnv1a_64(&raw);
+                            if h != last_thumb_hash {
+                                if let Some(jpg) = encode_thumb_jpeg240(&raw) {
+                                    if send_line(&mut stream, &format!("COVER {}", jpg.len())).is_err()
+                                        || stream.write_all(&jpg).is_err()
+                                        || stream.flush().is_err()
+                                    {
+                                        break;
+                                    }
+                                    last_thumb_hash = h;
+                                    cover_cleared = false;
+                                }
+                            }
+                        } else if !cover_cleared && track_changed_at.elapsed() >= Duration::from_millis(1200) {
+                            if send_line(&mut stream, "COVER 0").is_err() {
                                 break;
                             }
-                        } else if send_line(&mut stream, "COVER 0").is_err() {
-                            break;
+                            last_thumb_hash = 0;
+                            cover_cleared = true;
                         }
                     }
                 }
