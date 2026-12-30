@@ -44,6 +44,13 @@
 #define IR_DEV            "/dev/input/event0"
 #define OFFLINE_CACHE_DIR "/tmp/k15-spotify-offline"
 #define SPOT_LOG_PATH     "/tmp/k15-spotify.log"
+#define PC_STATE_PATH     "/tmp/k15-pc.state"
+#define PC_STATE_TMP      "/tmp/k15-pc.state.tmp"
+#define PC_COVER_PATH     "/tmp/k15-pc.jpg"
+#define PC_COVER_TMP      "/tmp/k15-pc.jpg.tmp"
+#define PC_CTL_SOCK       "/tmp/k15-pc-ctl.sock"
+#define PC_TCP_PORT       15442
+#define PC_MAX_COVER      (256 * 1024)
 #define CACHE_MAX_AGE_SEC 1800
 #define CACHE_MAX_BYTES   (1024 * 1024)
 #define SPOT_LOG_MAX_SZ   (256 * 1024)
@@ -205,10 +212,15 @@ static void push_progress(uint32_t pos_ms) {
 }
 
 // Perceptual 2-color vibrant extractor from decoded 240x240 RGB album art
-static uint8_t g_album_c1[3] = { 0, 140, 255 };
-static uint8_t g_album_c2[3] = { 0, 140, 255 };
-static int g_album_colors_valid = 0;
-static int g_album_colors_dirty = 0;
+static uint8_t g_spot_c1[3] = { 0, 140, 255 };
+static uint8_t g_spot_c2[3] = { 0, 140, 255 };
+static int g_spot_colors_valid = 0;
+static int g_spot_colors_dirty = 0;
+
+static uint8_t g_pc_c1[3] = { 0, 140, 255 };
+static uint8_t g_pc_c2[3] = { 0, 140, 255 };
+static int g_pc_colors_valid = 0;
+static int g_pc_colors_dirty = 0;
 
 static void rgb_to_hsv(float r, float g, float b, float *h, float *s, float *v) {
     float mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
@@ -256,31 +268,33 @@ static void enrich_led_color(float r, float g, float b, uint8_t out[3]) {
     hsv_to_rgb(h, s, v, out);
 }
 
-static void extract_album_colors(const uint8_t *rgb, int sz, uint8_t c1[3], uint8_t c2[3]) {
+static void extract_album_colors(const uint8_t *rgb, int w, int h, uint8_t c1[3], uint8_t c2[3]) {
     enum { BINS = 24 };
     float wsum[BINS] = {0}, rsum[BINS] = {0}, gsum[BINS] = {0}, bsum[BINS] = {0};
     float all_r = 0, all_g = 0, all_b = 0, all_n = 0;
 
-    for (int y = 2; y < sz; y += 4) {
-        for (int x = 2; x < sz; x += 4) {
-            const uint8_t *p = rgb + (y * sz + x) * 3;
+    int step_y = h > 60 ? (h / 60) : 1;
+    int step_x = w > 60 ? (w / 60) : 1;
+    for (int y = 0; y < h; y += step_y) {
+        for (int x = 0; x < w; x += step_x) {
+            const uint8_t *p = rgb + (y * w + x) * 3;
             float r = p[0] / 255.0f, g = p[1] / 255.0f, b = p[2] / 255.0f;
             all_r += r; all_g += g; all_b += b; all_n += 1.0f;
 
-            float h, s, v;
-            rgb_to_hsv(r, g, b, &h, &s, &v);
+            float hh, s, v;
+            rgb_to_hsv(r, g, b, &hh, &s, &v);
             if (v < 0.12f || s < 0.16f) continue;
 
             // Favor vivid, mid-bright album art colors over dark shadows or blown-out whites
             float val_w = 1.0f - fabsf(v - 0.65f) * 0.65f;
             if (val_w < 0.2f) val_w = 0.2f;
-            float w = s * s * v * val_w;
-            int bin = (int)(h / (360.0f / BINS)) % BINS;
+            float wt = s * s * v * val_w;
+            int bin = (int)(hh / (360.0f / BINS)) % BINS;
             if (bin < 0) bin += BINS;
-            wsum[bin] += w;
-            rsum[bin] += r * w;
-            gsum[bin] += g * w;
-            bsum[bin] += b * w;
+            wsum[bin] += wt;
+            rsum[bin] += r * wt;
+            gsum[bin] += g * wt;
+            bsum[bin] += b * wt;
         }
     }
 
@@ -410,10 +424,9 @@ static int transcode_cover_baseline(const char *src, const char *tmp, const char
     stbi_image_free(img);
 
     // Extract vibrant primary + accent colors while resized RGB buffer is already in RAM
-    extract_album_colors(resized, COVER_SZ, g_album_c1, g_album_c2);
-    lights_write_colors(g_album_c1, g_album_c2);
-    g_album_colors_valid = 1;
-    g_album_colors_dirty = 1;
+    extract_album_colors(resized, COVER_SZ, COVER_SZ, g_spot_c1, g_spot_c2);
+    g_spot_colors_valid = 1;
+    g_spot_colors_dirty = 1;
 
     if (!stbi_write_jpg(tmp, COVER_SZ, COVER_SZ, 3, resized, 82)) {
         unlink(tmp);
@@ -583,6 +596,182 @@ static void tail_poll(log_tail_t *t, const spot_state_t *st, int input_mode, int
     }
 }
 
+// ---------- PC USB-mode LAN Sync Receiver (TCP :15442 + local /tmp/k15-pc-ctl.sock) ----------
+
+static spot_state_t g_pc_st;
+static uint8_t g_pc_jpg_buf[PC_MAX_COVER];
+static char g_pc_line_buf[1024];
+static size_t g_pc_line_len = 0;
+static size_t g_pc_bin_expect = 0;
+static size_t g_pc_bin_got = 0;
+static uint64_t g_pc_last_rx_ms = 0;
+static int g_pc_fd = -1;
+
+static void pc_write_state_file(void) {
+    FILE *f = fopen(PC_STATE_TMP, "w");
+    if (!f) return;
+    fprintf(f, "state=%s\ntitle=%s\nartist=%s\nalbum=%s\nduration=%u\nposition=%u\nat=%llu\ncover=%d\n",
+            g_pc_st.state[0] ? g_pc_st.state : "none",
+            g_pc_st.title, g_pc_st.artist, g_pc_st.album,
+            g_pc_st.duration_ms, g_pc_st.position_ms,
+            (unsigned long long)g_pc_st.at_ms, g_pc_st.cover);
+    fclose(f);
+    rename(PC_STATE_TMP, PC_STATE_PATH);
+}
+
+static void pc_clear_state(void) {
+    memset(&g_pc_st, 0, sizeof(g_pc_st));
+    strcpy(g_pc_st.state, "none");
+    unlink(PC_COVER_PATH);
+    pc_write_state_file();
+}
+
+static void pc_send_cmd(const char *cmd) {
+    if (g_pc_fd < 0 || !cmd || !*cmd) return;
+    char out[32];
+    int n = snprintf(out, sizeof(out), "CMD %s\n", cmd);
+    if (n > 0) {
+        if (send(g_pc_fd, out, (size_t)n, MSG_NOSIGNAL) < 0) { /* ignore */ }
+    }
+}
+
+static int pc_open_tcp_listener(void) {
+    int fd = socket(AF_INET, SOCK_STREAM | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = htons(PC_TCP_PORT);
+    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(fd, 2) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int pc_open_ctl_sock(void) {
+    unlink(PC_CTL_SOCK);
+    int fd = socket(AF_UNIX, SOCK_DGRAM | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, PC_CTL_SOCK, sizeof(a.sun_path) - 1);
+    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+        close(fd);
+        return -1;
+    }
+    chmod(PC_CTL_SOCK, 0666);
+    return fd;
+}
+
+static void pc_handle_line(char *line, uint64_t now) {
+    if (strncmp(line, "PING", 4) == 0) {
+        return;
+    } else if (strncmp(line, "STATE ", 6) == 0) {
+        const char *s = line + 6;
+        strncpy(g_pc_st.state, s, sizeof(g_pc_st.state) - 1);
+        g_pc_st.state[sizeof(g_pc_st.state) - 1] = '\0';
+        g_pc_st.at_ms = now;
+        pc_write_state_file();
+    } else if (strncmp(line, "META ", 5) == 0) {
+        // META dur_ms|pos_ms|title|artist|album
+        char *p = line + 5;
+        char *f1 = strchr(p, '|'); if (!f1) return; *f1++ = '\0';
+        char *f2 = strchr(f1, '|'); if (!f2) return; *f2++ = '\0';
+        char *f3 = strchr(f2, '|'); if (!f3) return; *f3++ = '\0';
+        char *f4 = strchr(f3, '|'); if (!f4) return; *f4++ = '\0';
+        g_pc_st.duration_ms = (uint32_t)strtoul(p, NULL, 10);
+        g_pc_st.position_ms = (uint32_t)strtoul(f1, NULL, 10);
+        g_pc_st.at_ms = now;
+        strncpy(g_pc_st.title,  f2, sizeof(g_pc_st.title) - 1);  g_pc_st.title[sizeof(g_pc_st.title) - 1] = '\0';
+        strncpy(g_pc_st.artist, f3, sizeof(g_pc_st.artist) - 1); g_pc_st.artist[sizeof(g_pc_st.artist) - 1] = '\0';
+        strncpy(g_pc_st.album,  f4, sizeof(g_pc_st.album) - 1);  g_pc_st.album[sizeof(g_pc_st.album) - 1] = '\0';
+        pc_write_state_file();
+    } else if (strncmp(line, "COVER ", 6) == 0) {
+        unsigned long n = strtoul(line + 6, NULL, 10);
+        if (n == 0) {
+            g_pc_st.cover = 0;
+            unlink(PC_COVER_PATH);
+            pc_write_state_file();
+        } else if (n <= PC_MAX_COVER) {
+            g_pc_bin_expect = (size_t)n;
+            g_pc_bin_got = 0;
+        }
+    }
+}
+
+static void pc_finish_cover(void) {
+    FILE *f = fopen(PC_COVER_TMP, "wb");
+    if (f) {
+        fwrite(g_pc_jpg_buf, 1, g_pc_bin_expect, f);
+        fclose(f);
+        rename(PC_COVER_TMP, PC_COVER_PATH);
+    }
+    int w = 0, h = 0, ch = 0;
+    uint8_t *img = stbi_load_from_memory(g_pc_jpg_buf, (int)g_pc_bin_expect, &w, &h, &ch, 3);
+    if (img && w > 0 && h > 0) {
+        extract_album_colors(img, w, h, g_pc_c1, g_pc_c2);
+        stbi_image_free(img);
+        g_pc_colors_valid = 1;
+        g_pc_colors_dirty = 1;
+    }
+    g_pc_st.cover = 1;
+    pc_write_state_file();
+    g_pc_bin_expect = 0;
+    g_pc_bin_got = 0;
+}
+
+static void pc_drain_socket(uint64_t now) {
+    if (g_pc_fd < 0) return;
+    uint8_t tmp[4096];
+    for (;;) {
+        ssize_t r = recv(g_pc_fd, tmp, sizeof(tmp), 0);
+        if (r < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            close(g_pc_fd); g_pc_fd = -1;
+            g_pc_line_len = 0; g_pc_bin_expect = g_pc_bin_got = 0;
+            pc_clear_state();
+            return;
+        }
+        if (r == 0) {
+            close(g_pc_fd); g_pc_fd = -1;
+            g_pc_line_len = 0; g_pc_bin_expect = g_pc_bin_got = 0;
+            pc_clear_state();
+            return;
+        }
+        g_pc_last_rx_ms = now;
+        size_t pos = 0;
+        while (pos < (size_t)r) {
+            if (g_pc_bin_expect > 0) {
+                size_t need = g_pc_bin_expect - g_pc_bin_got;
+                size_t avail = (size_t)r - pos;
+                size_t take = avail < need ? avail : need;
+                memcpy(g_pc_jpg_buf + g_pc_bin_got, tmp + pos, take);
+                g_pc_bin_got += take;
+                pos += take;
+                if (g_pc_bin_got >= g_pc_bin_expect) {
+                    pc_finish_cover();
+                }
+            } else {
+                uint8_t ch = tmp[pos++];
+                if (ch == '\n') {
+                    while (g_pc_line_len > 0 && g_pc_line_buf[g_pc_line_len - 1] == '\r')
+                        g_pc_line_len--;
+                    g_pc_line_buf[g_pc_line_len] = '\0';
+                    pc_handle_line(g_pc_line_buf, now);
+                    g_pc_line_len = 0;
+                } else if (g_pc_line_len + 1 < sizeof(g_pc_line_buf)) {
+                    g_pc_line_buf[g_pc_line_len++] = (char)ch;
+                }
+            }
+        }
+    }
+}
+
 int main(void) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
@@ -591,6 +780,9 @@ int main(void) {
     signal(SIGCHLD, SIG_IGN); // auto-reap async Govee UDP sync children
 
     int ir_fd = open(IR_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int pc_srv_fd = pc_open_tcp_listener();
+    int pc_ctl_fd = pc_open_ctl_sock();
+    pc_clear_state();
 
     log_tail_t tail = {0};
     tail_open(&tail, 1);
@@ -636,6 +828,7 @@ int main(void) {
     const int LED_FADE_STEPS = 16;
     uint64_t last_fade_ms = 0;
     int knobs_showing_art = 0;
+    int prev_pc_active = 0;
 
     // Debounce timers so rapid skips never hammer mq_ui
     uint64_t meta_due_ms = 0;
@@ -652,20 +845,51 @@ int main(void) {
 
     while (!g_quit) {
         int poll_ms = (led_fade_step > 0) ? 28 : 100;
-        struct pollfd pfd;
-        if (ir_fd >= 0) {
-            pfd.fd = ir_fd;
-            pfd.events = POLLIN;
-            poll(&pfd, 1, poll_ms);
-        } else {
-            usleep((useconds_t)poll_ms * 1000u);
-        }
+        struct pollfd pfds[4];
+        int nfds = 0, ir_i = -1, srv_i = -1, pc_i = -1, ctl_i = -1;
+        if (ir_fd >= 0)     { ir_i  = nfds; pfds[nfds].fd = ir_fd;     pfds[nfds].events = POLLIN; nfds++; }
+        if (pc_srv_fd >= 0) { srv_i = nfds; pfds[nfds].fd = pc_srv_fd; pfds[nfds].events = POLLIN; nfds++; }
+        if (g_pc_fd >= 0)   { pc_i  = nfds; pfds[nfds].fd = g_pc_fd;   pfds[nfds].events = POLLIN; nfds++; }
+        if (pc_ctl_fd >= 0) { ctl_i = nfds; pfds[nfds].fd = pc_ctl_fd; pfds[nfds].events = POLLIN; nfds++; }
+        if (nfds > 0) poll(pfds, (nfds_t)nfds, poll_ms);
+        else          usleep((useconds_t)poll_ms * 1000u);
 
         uint64_t now = mono_ms();
-        int active = (strcmp(st.state, "playing") == 0 || strcmp(st.state, "paused") == 0);
 
-        // 1. IR remote control
-        if (ir_fd >= 0 && (pfd.revents & POLLIN)) {
+        // 0. PC LAN sync accept, receive, and touchscreen control relay
+        if (srv_i >= 0 && (pfds[srv_i].revents & POLLIN)) {
+            int cfd = accept(pc_srv_fd, NULL, NULL);
+            if (cfd >= 0) {
+                int fl = fcntl(cfd, F_GETFL, 0);
+                if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+                if (g_pc_fd >= 0) close(g_pc_fd);
+                g_pc_fd = cfd;
+                g_pc_line_len = 0; g_pc_bin_expect = g_pc_bin_got = 0;
+                g_pc_last_rx_ms = now;
+            }
+        }
+        if (pc_i >= 0 && (pfds[pc_i].revents & (POLLIN | POLLERR | POLLHUP))) {
+            pc_drain_socket(now);
+        }
+        if (g_pc_fd >= 0 && (now - g_pc_last_rx_ms) > 25000ULL) {
+            close(g_pc_fd); g_pc_fd = -1;
+            pc_clear_state();
+        }
+        if (ctl_i >= 0 && (pfds[ctl_i].revents & POLLIN)) {
+            char cbuf[32];
+            ssize_t cn;
+            while ((cn = recv(pc_ctl_fd, cbuf, sizeof(cbuf) - 1, 0)) > 0) {
+                cbuf[cn] = '\0';
+                pc_send_cmd(cbuf);
+            }
+        }
+
+        int active = (strcmp(st.state, "playing") == 0 || strcmp(st.state, "paused") == 0);
+        int pc_active = (g_pc_fd >= 0 &&
+                         (strcmp(g_pc_st.state, "playing") == 0 || strcmp(g_pc_st.state, "paused") == 0));
+
+        // 1. IR remote control (Streaming -> Spotify Connect; USB DAC -> Windows PC)
+        if (ir_i >= 0 && (pfds[ir_i].revents & POLLIN)) {
             struct input_event ev;
             while (read(ir_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type != EV_MSC || ev.code != MSC_SCAN) continue;
@@ -681,7 +905,8 @@ int main(void) {
                 }
                 last_ir_code = sc;
                 last_ir_ms = now;
-                if (active) send_spot_cmd(cmd);
+                if (input_mode == 1 && g_pc_fd >= 0) pc_send_cmd(cmd);
+                else if (active) send_spot_cmd(cmd);
             }
         }
 
@@ -697,6 +922,13 @@ int main(void) {
         // 3. Poll K15 input mode & LED brightness every 1 s
         int want_led_refresh = 0;
         int want_govee_refresh = 0;
+        if (pc_active != prev_pc_active) {
+            prev_pc_active = pc_active;
+            if (input_mode == 1) {
+                want_led_refresh = 1;
+                if (pc_active) want_govee_refresh = 1;
+            }
+        }
         if (now - last_input_poll >= 1000) {
             last_input_poll = now;
             prev_input_mode = input_mode;
@@ -707,6 +939,10 @@ int main(void) {
                 cover_due_ms = now + 500;
                 last_cover_track[0] = '\0';
                 want_led_refresh = 1;
+                want_govee_refresh = 1;
+            } else if (input_mode != prev_input_mode) {
+                want_led_refresh = 1;
+                if (input_mode == 1 && pc_active) want_govee_refresh = 1;
             }
             if (rgb_level != prev_rgb_level && knobs_showing_art) {
                 want_led_refresh = 1;
@@ -735,7 +971,7 @@ int main(void) {
 
             if (strcmp(st.state, "playing") == 0 && strcmp(prev_st.state, "playing") != 0) {
                 query_sysconfig(&input_mode, &rgb_level);
-                if (g_album_colors_valid) want_led_refresh = 1;
+                if (g_spot_colors_valid) want_led_refresh = 1;
             }
 
             if (active) {
@@ -851,19 +1087,32 @@ int main(void) {
         }
 
         // 7. Apply album-art colors to K15 knob LEDs (smooth crossfade) & Govee LAN (ON-only)
-        if (g_album_colors_dirty) {
-            g_album_colors_dirty = 0;
-            want_led_refresh = 1;
-            want_govee_refresh = 1;
+        //    Supports BOTH Streaming (INPUT_MODE=7 -> Spotify) and USB DAC (INPUT_MODE=1 -> PC)
+        if (g_spot_colors_dirty) {
+            g_spot_colors_dirty = 0;
+            if (input_mode == 7) { want_led_refresh = 1; want_govee_refresh = 1; }
         }
+        if (g_pc_colors_dirty) {
+            g_pc_colors_dirty = 0;
+            if (input_mode == 1) { want_led_refresh = 1; want_govee_refresh = 1; }
+        }
+
+        const uint8_t *act_c1 = NULL, *act_c2 = NULL;
+        if (input_mode == 7 && active && g_spot_colors_valid) {
+            act_c1 = g_spot_c1; act_c2 = g_spot_c2;
+        } else if (input_mode == 1 && pc_active && g_pc_colors_valid) {
+            act_c1 = g_pc_c1; act_c2 = g_pc_c2;
+        }
+
         if (want_led_refresh) {
-            if (active && lcfg.knob_enable && g_album_colors_valid && input_mode == 7) {
+            if (act_c1 && lcfg.knob_enable) {
+                lights_write_colors(act_c1, act_c2);
                 memcpy(led_start, led_cur, sizeof(led_cur));
-                k15_ws2812_targets(lcfg.knob_mode, rgb_level, g_album_c1, g_album_c2, led_target);
+                k15_ws2812_targets(lcfg.knob_mode, rgb_level, act_c1, act_c2, led_target);
                 led_fade_step = 1;
                 last_fade_ms = 0;
                 knobs_showing_art = 1;
-            } else if (knobs_showing_art && (!lcfg.knob_enable || !active || input_mode != 7)) {
+            } else if (knobs_showing_art) {
                 memcpy(led_start, led_cur, sizeof(led_cur));
                 k15_ws2812_targets(KNOB_MODE_PRIMARY, rgb_level, stock_blue, stock_blue, led_target);
                 led_fade_step = 1;
@@ -871,8 +1120,9 @@ int main(void) {
                 knobs_showing_art = 0;
             }
         }
-        if (want_govee_refresh && active && g_album_colors_valid && input_mode == 7) {
-            spawn_govee_sync(&lcfg, g_album_c1, g_album_c2);
+        if (want_govee_refresh && act_c1) {
+            lights_write_colors(act_c1, act_c2);
+            spawn_govee_sync(&lcfg, act_c1, act_c2);
         }
 
         // Advance smooth knob LED crossfade (~30 fps, 16 steps = ~480 ms)
@@ -902,5 +1152,9 @@ int main(void) {
 
     if (tail.fp) fclose(tail.fp);
     if (ir_fd >= 0) close(ir_fd);
+    if (g_pc_fd >= 0) close(g_pc_fd);
+    if (pc_srv_fd >= 0) close(pc_srv_fd);
+    if (pc_ctl_fd >= 0) close(pc_ctl_fd);
+    unlink(PC_CTL_SOCK);
     return 0;
 }

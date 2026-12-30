@@ -150,3 +150,18 @@ The FiiO K15's two front rotary knobs are illuminated by **6 individually addres
 ### Govee LAN Control (ON-Only Guard)
 - **Discovery (`Lights` UI → `Scan`):** Sends Govee's LAN multicast `scan` JSON packet to `239.255.255.250:4001`, listens on UDP `4002`, and saves discovered devices into `/usr/data/spotify/lights.conf` (`govee=<ip>|<sku>|<enabled>`).
 - **Safe ON-only sync:** On track/config changes, `k15-spotbridge` forks a short-lived child process (zero main-loop blocking) that queries `devStatus` on UDP `4003` for each enabled light and **only** sends `colorwc` (`colorTemInKelvin: 0`) if that light's live reply reports `"onOff": 1`.
+
+---
+
+## 7. Windows PC USB DAC Bridge (`TCP :15442` + Windows SMTC)
+
+Because USB Audio Class 2.0 does not carry track metadata or album art over the USB-C cable (which connects to the K15's XMOS XU316 chip), `pc/k15-pc-sync.ps1` bridges metadata, cover art, and playback controls over the LAN using a simple line-framed TCP protocol initiated outbound from Windows (requiring no Windows Firewall inbound rules):
+
+- **PC → K15 (`k15-spotbridge` on `TCP :15442`):**
+  - `STATE <playing|paused|stopped>\n`
+  - `META <duration_ms>|<position_ms>|<title>|<artist>|<album>\n`
+  - `COVER <len>\n` followed by `<len>` bytes of 240×240 center-cropped Baseline JPEG (from Windows SMTC `Thumbnail`)
+  - `PING\n` every 5 s (25 s timeout auto-clears state on PC sleep/disconnect)
+- **K15 → PC (same TCP socket):**
+  - `CMD p\n`, `CMD n\n`, `CMD b\n` — triggered by FiiO IR remote (`/dev/input/event0`) when `INPUT_MODE == 1` (USB DAC) or by the USB Now Playing touchscreen buttons via `/tmp/k15-pc-ctl.sock`, invoking Windows SMTC `TryTogglePlayPauseAsync` / `TrySkipNextAsync` / `TrySkipPreviousAsync`.
+- **Dual-source lighting & display:** `k15-spotbridge` maintains separate color pairs for Streaming (`INPUT_MODE == 7`, Spotify) and USB DAC (`INPUT_MODE == 1`, PC) and automatically switches knob LEDs, `/tmp/k15-lights.state`, and ON-only Govee sync whenever the K15 input mode changes. `k15-spec` opens the USB Now Playing screen on single tap from the VU meter or double-tap on the stock USB screen (avoiding collisions with FiiO's single-tap Settings/Input menus).
