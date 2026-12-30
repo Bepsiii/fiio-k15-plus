@@ -8,6 +8,7 @@
 //  - Waits 1500 ms before clearing on stopped/none to avoid flicker during track transitions.
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -38,8 +39,12 @@
 #define COVER_DST    "/usr/data/fiio/cover.jpg"
 #define COVER_TMP    "/usr/data/fiio/cover.jpg.tmp"
 #define SOCK_PATH    "/tmp/k15-spotify.sock"
-#define UI_LOG_PATH  "/usr/data/fiio/log/fiio_ui.log"
-#define IR_DEV       "/dev/input/event0"
+#define UI_LOG_PATH       "/usr/data/fiio/log/fiio_ui.log"
+#define IR_DEV            "/dev/input/event0"
+#define OFFLINE_CACHE_DIR "/tmp/k15-spotify-offline"
+#define SPOT_LOG_PATH     "/tmp/k15-spotify.log"
+#define CACHE_MAX_AGE_SEC 1800
+#define SPOT_LOG_MAX_SZ   (256 * 1024)
 
 #define IR_CODE_PLAY 0x00bebb08u
 #define IR_CODE_NEXT 0x00bebb09u
@@ -316,6 +321,40 @@ static void handle_ui_log_line(const char *line, const spot_state_t *st,
     }
 }
 
+static void prune_dir_older_than(const char *dir, time_t cutoff) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    char path[512];
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.' &&
+            (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+            continue;
+        int n = snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(path)) continue;
+        struct stat sb;
+        if (lstat(path, &sb) != 0) continue;
+        if (S_ISREG(sb.st_mode) && sb.st_mtime < cutoff) {
+            unlink(path);
+        }
+    }
+    closedir(d);
+}
+
+static void maintenance_tick(void) {
+    time_t now_wall = time(NULL);
+    if (now_wall > CACHE_MAX_AGE_SEC) {
+        time_t cutoff = now_wall - CACHE_MAX_AGE_SEC;
+        prune_dir_older_than(OFFLINE_CACHE_DIR "/art", cutoff);
+        prune_dir_older_than(OFFLINE_CACHE_DIR "/collections", cutoff);
+        prune_dir_older_than(OFFLINE_CACHE_DIR, cutoff);
+    }
+    struct stat lsb;
+    if (stat(SPOT_LOG_PATH, &lsb) == 0 && lsb.st_size > SPOT_LOG_MAX_SZ) {
+        if (truncate(SPOT_LOG_PATH, 0) != 0) { /* ignore */ }
+    }
+}
+
 static void tail_poll(log_tail_t *t, const spot_state_t *st, int input_mode, int *want_resync) {
     struct stat sb;
     if (stat(UI_LOG_PATH, &sb) != 0) return;
@@ -354,6 +393,7 @@ int main(void) {
     uint64_t last_input_poll = mono_ms();
     uint64_t last_state_poll = 0;
     uint64_t last_prog_push = 0;
+    uint64_t last_maint_ms = 0;
     uint32_t last_prog_sec = 0xFFFFFFFFu;
 
     // Debounce timers so rapid skips never hammer mq_ui
@@ -539,6 +579,12 @@ int main(void) {
                 last_prog_push = now;
                 last_ui_push_ms = now;
             }
+        }
+
+        // 7. Periodic 5-minute maintenance: prune cached offline art/metadata >30 min & cap log
+        if (last_maint_ms == 0 || (now - last_maint_ms) >= 300000ULL) {
+            last_maint_ms = now;
+            maintenance_tick();
         }
     }
 

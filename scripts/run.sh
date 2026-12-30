@@ -10,10 +10,16 @@ PIDFILE=/tmp/k15-spotify.pid
 BRPID=/tmp/k15-spotbridge.pid
 SPECPID=/tmp/k15-spec.pid
 
-mkdir -p "$SPOTDIR/cache" /tmp/k15-spotify-tmp
-
-# Stop any prior instance cleanly
+# Stop any prior instance cleanly before touching cache/tmp
 "$SPOTDIR/stop.sh" >/dev/null 2>&1
+
+mkdir -p "$SPOTDIR/cache" /tmp/k15-spotify-tmp /tmp/k15-spotify-offline
+
+# Keep credentials.json & volume on /usr/data, but keep offline art/metadata cache in RAM tmpfs
+if [ ! -L "$SPOTDIR/cache/offline" ]; then
+    rm -rf "$SPOTDIR/cache/offline"
+    ln -s /tmp/k15-spotify-offline "$SPOTDIR/cache/offline"
+fi
 
 # Start librespot watchdog loop (quiet logs, capped on start)
 (
@@ -22,9 +28,10 @@ mkdir -p "$SPOTDIR/cache" /tmp/k15-spotify-tmp
         start=$(date +%s)
         [ "$(date +%Y)" -lt 2025 ] && /etc/init.d/S49ntp restart >/dev/null 2>&1
         rm -rf /tmp/k15-spotify-tmp
-        mkdir -p /tmp/k15-spotify-tmp
+        mkdir -p /tmp/k15-spotify-tmp /tmp/k15-spotify-offline
         [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 65536 ] && tail -n 100 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
         "$SPOTDIR/librespot" \
+            -q \
             -n "FiiO K15" \
             -b 320 \
             -f S24_3 \
@@ -60,7 +67,7 @@ if [ -x "$SPOTDIR/k15-spotbridge" ]; then
     echo $! > "$BRPID"
 fi
 
-# Start swipe-up Hz/dB FFT Spectrum Visualizer
+# Start tap-to-open Hz/dB FFT Spectrum Visualizer
 if [ -x "$SPOTDIR/k15-spec" ]; then
     (
         while :; do

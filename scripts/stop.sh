@@ -12,4 +12,5 @@ killall k15-vumeter 2>/dev/null
 killall k15-spotui 2>/dev/null
 killall librespot 2>/dev/null
 sleep 1
+rm -rf /tmp/k15-spotify-offline
 rm -f /tmp/k15-spotify.sock /tmp/k15-spec.on /dev/shm/k15-fft.bin

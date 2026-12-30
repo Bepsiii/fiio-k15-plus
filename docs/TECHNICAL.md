@@ -123,3 +123,14 @@ Before `aplay` opens `hw:0,4`, `aplay-k15.sh` checks `SYSCONFIG.INPUT_MODE` and 
   2. Reads `/usr/data/fiio/theme` (`0..6`) and selects the matching FiiO palette (auto-switching text/grid contrast for dark and light themes).
   3. Renders 32 paired stereo L|R bars (or overlaid L/R smooth curves on tap) at 50 fps onto `/dev/fb0` pages 1–2 while copying FiiO's real live top bar (`y = 0..41`) from page 0 each frame.
   4. On any swipe or Menu key (`249`), slides back down, ungrabs touch (`EVIOCGRAB=0`), pans `/dev/fb0` back to page `0`, and removes `/tmp/k15-spec.on`.
+
+---
+
+## 5. 24/7 Flash & RAM Endurance
+
+Even with `-G` (`--disable-audio-cache`), `q2-librespot` caches per-track metadata and downloaded album cover JPEGs inside `<system-cache>/offline/` (including `offline/art/*.jpg`). On UBIFS `/usr/data` (~47 MB free), unbounded cover caching would gradually exhaust flash space and add unnecessary NAND wear during multi-week uptime.
+
+To keep the setup safe for continuous 24/7 operation without reboots:
+1. **`run.sh` symlinks `/usr/data/spotify/cache/offline` → `/tmp/k15-spotify-offline`** (RAM tmpfs), leaving only `credentials.json` and `volume` (~334 bytes) on `/usr/data`.
+2. **`k15-spotbridge` runs a 5-minute maintenance tick** that unlinks any cached files older than **30 minutes** (`mtime < now - 1800`) inside `/tmp/k15-spotify-offline` (`art/`, `collections/`, and root) and truncates `/tmp/k15-spotify.log` if it ever exceeds `256 KB`.
+3. **`librespot` runs with `-q` (`--quiet`)**, logging warnings and errors only.
