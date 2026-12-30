@@ -1,0 +1,72 @@
+#!/bin/sh
+# Standalone Spotify Connect + Native Stock UI Bridge + IR remote + Hz/dB Visualizer runner for FiiO K15
+SPOTDIR=/usr/data/spotify
+STATE=/tmp/k15-spotify.state
+SOCK=/tmp/k15-spotify.sock
+LOG=/tmp/k15-spotify.log
+BRLOG=/tmp/k15-spotbridge.log
+SPECLOG=/tmp/k15-spec.log
+PIDFILE=/tmp/k15-spotify.pid
+BRPID=/tmp/k15-spotbridge.pid
+SPECPID=/tmp/k15-spec.pid
+
+mkdir -p "$SPOTDIR/cache" /tmp/k15-spotify-tmp
+
+# Stop any prior instance cleanly
+"$SPOTDIR/stop.sh" >/dev/null 2>&1
+
+# Start librespot watchdog loop (quiet logs, capped on start)
+(
+    wait=3
+    while :; do
+        start=$(date +%s)
+        [ "$(date +%Y)" -lt 2025 ] && /etc/init.d/S49ntp restart >/dev/null 2>&1
+        rm -rf /tmp/k15-spotify-tmp
+        mkdir -p /tmp/k15-spotify-tmp
+        [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 65536 ] && tail -n 100 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+        "$SPOTDIR/librespot" \
+            -n "FiiO K15" \
+            -b 320 \
+            -f S24_3 \
+            -G \
+            -C "$SPOTDIR/cache" \
+            -t /tmp/k15-spotify-tmp \
+            -B subprocess \
+            --device "/bin/sh $SPOTDIR/aplay-k15.sh" \
+            --volume-ctrl log \
+            --initial-volume 100 \
+            --control-socket "$SOCK" \
+            --status-file "$STATE" >> "$LOG" 2>&1
+        rc=$?
+        echo "$(date '+%F %T') librespot exited rc=$rc" >> "$LOG"
+        if [ $(($(date +%s) - start)) -gt 60 ]; then
+            wait=3
+        elif [ $wait -lt 30 ]; then
+            wait=$((wait * 2))
+        fi
+        sleep $wait
+    done
+) </dev/null >/dev/null 2>&1 &
+echo $! > "$PIDFILE"
+
+# Start native Stock UI bridge + IR remote daemon
+if [ -x "$SPOTDIR/k15-spotbridge" ]; then
+    (
+        while :; do
+            "$SPOTDIR/k15-spotbridge" >> "$BRLOG" 2>&1
+            sleep 2
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    echo $! > "$BRPID"
+fi
+
+# Start swipe-up Hz/dB FFT Spectrum Visualizer
+if [ -x "$SPOTDIR/k15-spec" ]; then
+    (
+        while :; do
+            "$SPOTDIR/k15-spec" >> "$SPECLOG" 2>&1
+            sleep 2
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    echo $! > "$SPECPID"
+fi

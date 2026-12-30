@@ -1,0 +1,33 @@
+# Build outputs & downloaded toolchains/binaries
+build/
+dist/
+dl/
+out/
+third_party/
+tools/zig*/
+.venv/
+__pycache__/
+*.pyc
+
+# Compiled MIPS binaries
+k15-spotctl
+k15-spotbridge
+k15-vumeter
+k15-spec
+librespot-k15
+
+# Secrets, keys, credentials, device captures, and proprietary dumps
+.adbkey
+.adbkey.pub
+*.key
+*.pem
+credentials.json
+cache/
+tmp_*
+*.png
+*.jpg
+*.raw
+*.zip
+themes/
+.DS_Store
+Thumbs.db

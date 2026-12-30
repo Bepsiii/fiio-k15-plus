@@ -1,0 +1,771 @@
+// k15-spec: FiiO-native 50 fps Stereo L/R Split Hz/dB Spectrum Analyzer
+// Uses FiiO's exact system font (/usr/project/config/fonts/SourceHanSans-Regular.ttc via mmap),
+// live top status bar copied from /dev/fb0 page 0, and automatically follows all 7 FiiO
+// system themes (/usr/data/fiio/theme + live background sampling for dark & light themes).
+//
+// Gestures:
+//  - On VU meter screen: Tap anywhere below top bar -> opens FFT immediately.
+//  - On FFT screen: Tap -> toggles Stereo Split Bars <-> Stereo Dual Curves.
+//                   Swipe (any direction) or Menu key -> slides back to VU meter.
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
+
+#define PANEL_W 240
+#define PANEL_H 1020
+#define SCR_W   1020
+#define SCR_H   240
+#define NPIX    (PANEL_W * PANEL_H)
+
+#define TOPBAR_H   42
+#define SRC_BANDS  64
+#define VIS_BANDS  32     // 32 stereo L|R pairs across 928 px = 29 px/pair
+#define F_MIN      28.0f
+#define F_MAX      18000.0f
+#define DB_MIN     -60.0f
+#define DB_MAX     0.0f
+
+#define PLOT_X  72
+#define PLOT_Y  50
+#define PLOT_W  928
+#define PLOT_H  152
+
+#define K15_KEY_MENU 249
+
+#define FB_DEV       "/dev/fb0"
+#define KEY_DEV      "/dev/input/event1"
+#define TOUCH_DEV    "/dev/input/event2"
+#define UI_LOG_PATH  "/usr/data/fiio/log/fiio_ui.log"
+#define THEME_PATH   "/usr/data/fiio/theme"
+#define FFT_SHM_PATH "/dev/shm/k15-fft.bin"
+#define SPEC_ON_FLAG "/tmp/k15-spec.on"
+#define FIIO_FONT    "/usr/project/config/fonts/SourceHanSans-Regular.ttc"
+#define FALLBACK_FONT "/usr/data/spotify/font-bold.ttf"
+#define FFT_MAGIC    0x4B313553u // "K15S"
+
+typedef struct {
+    uint32_t magic;
+    uint32_t seq;
+    uint64_t ts_ms;
+    float left_db;
+    float right_db;
+    float bands_l[SRC_BANDS];
+    float bands_r[SRC_BANDS];
+} k15_fft_shm_t;
+
+typedef struct {
+    uint8_t *buf;
+    size_t map_len;
+    int is_mmap;
+    stbtt_fontinfo info;
+    int ok;
+} font_t;
+
+typedef struct {
+    uint32_t l_lo, l_hi, l_hot; // Left bar ramp (-60..-10) and hot zone (-10..0)
+    uint32_t r_lo, r_hi, r_hot; // Right bar ramp (-60..-10) and hot zone (-10..0)
+    uint32_t accent;            // 0 dB line / 0 label accent
+} fiio_palette_t;
+
+// Exact palettes sampled from FiiO's vu_chart1..7.png & theam/1..7.png
+// Indexed by /usr/data/fiio/theme (0..6)
+static const fiio_palette_t k_themes[7] = {
+    // 0: Theme 1 - Retro Orange (warm amber + vintage crimson)
+    { 0x8A5622u, 0xF0B258u, 0xE02828u,  0x6C381Au, 0xCC7438u, 0xF05820u,  0xE02828u },
+    // 1: Theme 2 - Tech Gray (matte silver + FiiO cyan + VU needle red)
+    { 0x6A727Au, 0xC4CCD4u, 0x58F0F0u,  0x7A5458u, 0xC48286u, 0xE82828u,  0x58F0F0u },
+    // 2: Theme 3 - Sky Cyan (crisp white/ice + vibrant sky cyan)
+    { 0x4E8E98u, 0xDCEEF2u, 0x38E0E0u,  0x2B6B7Au, 0x68C8D4u, 0x18B4C4u,  0x38E0E0u },
+    // 3: Theme 4 - Coral Orange (warm peach + coral orange)
+    { 0x8C5038u, 0xF4D4BCu, 0xE85818u,  0x783C28u, 0xD88258u, 0xFF7C28u,  0xE85818u },
+    // 4: Theme 5 - Deep Sea Blue (crisp white/steel + sunset coral)
+    { 0x5A7298u, 0xDCE8F6u, 0xE86848u,  0x405882u, 0x88A8D8u, 0xF08458u,  0xE86848u },
+    // 5: Theme 6 - Glacier Silver (light theme: dark charcoal + glacier teal + red)
+    { 0x7A848Eu, 0x30363Cu, 0x20A8A8u,  0x8C96A0u, 0x56626Eu, 0xD83030u,  0x20A8A8u },
+    // 6: Theme 7 - Lake Cyan (mint green + warm sunset gold)
+    { 0x387860u, 0x60E0A0u, 0xE8A870u,  0x5A5448u, 0xB89468u, 0xE87848u,  0x60E0A0u },
+};
+
+static volatile sig_atomic_t g_quit = 0;
+static void on_sig(int s) { (void)s; g_quit = 1; }
+
+static int fb_fd = -1;
+static uint32_t *fb_mem = NULL;
+static int fb_nbuf = 0, fb_cur = 0;
+static int touch_fd = -1, key_fd = -1;
+static int touch_grabbed = 0;
+static int spec_visible = 0;
+static int open_swipe_dir = -1;
+static int curve_mode = 0;
+
+static uint32_t canvas[SCR_W * SCR_H];
+static uint32_t bg_cache[SCR_W * SCR_H];
+static uint32_t page0_snap[SCR_W * SCR_H];
+static uint32_t anim_frame[SCR_W * SCR_H];
+static font_t f_sys;
+
+// Active theme state (rebuilt dynamically on each open if theme/bg changed)
+static int cur_theme_idx = 1;
+static uint32_t cur_bg = 0x1D1E20u;
+static int cur_is_light = 0;
+static uint32_t row_col_l[PLOT_H];
+static uint32_t row_col_r[PLOT_H];
+static uint32_t col_peak_l = 0xE6EEF4u;
+static uint32_t col_peak_r = 0xE89090u;
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static inline uint32_t rgb_u32(int r, int g, int b) {
+    if (r < 0) r = 0; else if (r > 255) r = 255;
+    if (g < 0) g = 0; else if (g > 255) g = 255;
+    if (b < 0) b = 0; else if (b > 255) b = 255;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+static inline uint32_t lerp_rgb(uint32_t a, uint32_t b, float t) {
+    if (t <= 0.0f) return a;
+    if (t >= 1.0f) return b;
+    int ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
+    int br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
+    return rgb_u32(ar + (int)((br - ar) * t + 0.5f),
+                   ag + (int)((bg - ag) * t + 0.5f),
+                   ab + (int)((bb - ab) * t + 0.5f));
+}
+
+static inline uint32_t blend_px(uint32_t dst, uint32_t src, int a) {
+    if (a <= 0) return dst;
+    if (a >= 255) return src;
+    int dr = (dst >> 16) & 255, dg = (dst >> 8) & 255, db = dst & 255;
+    int sr = (src >> 16) & 255, sg = (src >> 8) & 255, sb = src & 255;
+    return rgb_u32(dr + ((sr - dr) * a) / 255,
+                   dg + ((sg - dg) * a) / 255,
+                   db + ((sb - db) * a) / 255);
+}
+
+static inline void put_px(uint32_t *buf, int x, int y, uint32_t c, int a) {
+    if ((unsigned)x >= SCR_W || (unsigned)y >= SCR_H || a <= 0) return;
+    uint32_t *p = &buf[y * SCR_W + x];
+    *p = (a >= 255) ? c : blend_px(*p, c, a);
+}
+
+static void fill_rect(uint32_t *buf, int x, int y, int w, int h, uint32_t c, int a) {
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = x + w > SCR_W ? SCR_W : x + w;
+    int y1 = y + h > SCR_H ? SCR_H : y + h;
+    for (int j = y0; j < y1; j++)
+        for (int i = x0; i < x1; i++)
+            put_px(buf, i, j, c, a);
+}
+
+// ---- Font loading via read-only mmap (handles 21 MB SourceHanSans .ttc with ~0 RAM) ----
+static int load_font_mmap(font_t *f, const char *path) {
+    memset(f, 0, sizeof(*f));
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || sb.st_size <= 0) { close(fd); return 0; }
+    void *m = mmap(NULL, (size_t)sb.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return 0;
+    int off = stbtt_GetFontOffsetForIndex((const unsigned char *)m, 0);
+    if (off < 0 || !stbtt_InitFont(&f->info, (const unsigned char *)m, off)) {
+        munmap(m, (size_t)sb.st_size);
+        return 0;
+    }
+    f->buf = (uint8_t *)m;
+    f->map_len = (size_t)sb.st_size;
+    f->is_mmap = 1;
+    f->ok = 1;
+    return 1;
+}
+
+static void free_font(font_t *f) {
+    if (f->buf && f->is_mmap) munmap(f->buf, f->map_len);
+    f->buf = NULL;
+    f->ok = 0;
+}
+
+static int measure_text(const font_t *f, float px_h, const char *s) {
+    if (!f->ok || !s) return 0;
+    float scale = stbtt_ScaleForPixelHeight(&f->info, px_h);
+    float x = 0.0f;
+    for (int prev = 0; *s; prev = (unsigned char)*s++) {
+        int cp = (unsigned char)*s;
+        if (prev) x += stbtt_GetCodepointKernAdvance(&f->info, prev, cp) * scale;
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&f->info, cp, &adv, &lsb);
+        x += adv * scale;
+    }
+    return (int)(x + 0.5f);
+}
+
+static void draw_text(uint32_t *buf, const font_t *f, float px_h, int x, int y_top,
+                      const char *s, uint32_t color, int alpha) {
+    if (!f->ok || !s || !*s) return;
+    float scale = stbtt_ScaleForPixelHeight(&f->info, px_h);
+    int asc = 0, desc = 0, gap = 0;
+    stbtt_GetFontVMetrics(&f->info, &asc, &desc, &gap);
+    int baseline = y_top + (int)(asc * scale);
+    float cx = (float)x;
+    for (int prev = 0; *s; prev = (unsigned char)*s++) {
+        int cp = (unsigned char)*s;
+        if (prev) cx += stbtt_GetCodepointKernAdvance(&f->info, prev, cp) * scale;
+        int gw = 0, gh = 0, xoff = 0, yoff = 0, adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&f->info, cp, &adv, &lsb);
+        uint8_t *bmp = stbtt_GetCodepointBitmap(&f->info, scale, scale, cp, &gw, &gh, &xoff, &yoff);
+        if (bmp) {
+            int xb = (int)(cx + 0.5f);
+            for (int j = 0; j < gh; j++)
+                for (int i = 0; i < gw; i++) {
+                    int a = (bmp[j * gw + i] * alpha) / 255;
+                    if (a > 0) put_px(buf, xb + xoff + i, baseline + yoff + j, color, a);
+                }
+            stbtt_FreeBitmap(bmp, NULL);
+        }
+        cx += adv * scale;
+    }
+}
+
+static int fb_pan(int page) {
+    if (fb_fd < 0) return -1;
+    struct fb_var_screeninfo var;
+    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &var) < 0) return -1;
+    var.yoffset = (uint32_t)(page * PANEL_H);
+    return ioctl(fb_fd, FBIOPAN_DISPLAY, &var);
+}
+
+static int fb_init(void) {
+    fb_fd = open(FB_DEV, O_RDWR | O_CLOEXEC);
+    if (fb_fd < 0) { perror("fb0"); return -1; }
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &var) < 0 ||
+        ioctl(fb_fd, FBIOGET_FSCREENINFO, &fix) < 0) {
+        close(fb_fd); fb_fd = -1; return -1;
+    }
+    fb_nbuf = (int)(var.yres_virtual / PANEL_H) - 1;
+    if (fb_nbuf > 2) fb_nbuf = 2;
+    if (fb_nbuf < 1) { close(fb_fd); fb_fd = -1; return -1; }
+    fb_mem = mmap(NULL, (size_t)(1 + fb_nbuf) * NPIX * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
+    if (fb_mem == MAP_FAILED) { fb_mem = NULL; close(fb_fd); fb_fd = -1; return -1; }
+    return 0;
+}
+
+static void fb_present(const uint32_t *src_canvas) {
+    if (!fb_mem) return;
+    int next = (fb_nbuf > 1) ? (fb_cur ^ 1) : 0;
+    uint32_t *out = fb_mem + (size_t)(1 + next) * NPIX;
+    for (int sx = 0; sx < SCR_W; sx++) {
+        const uint32_t *src = src_canvas + sx;
+        for (int sy = SCR_H - 1; sy >= 0; sy--)
+            *out++ = src[sy * SCR_W];
+    }
+    if (fb_pan(1 + next) == 0) fb_cur = next;
+}
+
+static void copy_live_fiio_topbar(uint32_t *dst_canvas) {
+    if (!fb_mem) return;
+    for (int sx = 0; sx < SCR_W; sx++) {
+        const uint32_t *col = fb_mem + (size_t)sx * PANEL_W;
+        for (int sy = 0; sy < TOPBAR_H; sy++)
+            dst_canvas[sy * SCR_W + sx] = col[(PANEL_W - 1) - sy];
+    }
+}
+
+static void snapshot_page0(void) {
+    if (!fb_mem) return;
+    for (int sx = 0; sx < SCR_W; sx++) {
+        const uint32_t *col = fb_mem + (size_t)sx * PANEL_W;
+        for (int sy = 0; sy < SCR_H; sy++)
+            page0_snap[sy * SCR_W + sx] = col[(PANEL_W - 1) - sy];
+    }
+}
+
+static void set_touch_grab(int on) {
+    if (touch_fd < 0 || touch_grabbed == on) return;
+    if (ioctl(touch_fd, EVIOCGRAB, on ? 1 : 0) == 0) touch_grabbed = on;
+}
+
+static void set_spec_flag(int on) {
+    if (on) {
+        int fd = open(SPEC_ON_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd >= 0) close(fd);
+    } else {
+        unlink(SPEC_ON_FLAG);
+    }
+}
+
+static float freq_to_x(float hz) {
+    float t = logf(hz / F_MIN) / logf(F_MAX / F_MIN);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return (float)PLOT_X + t * (float)PLOT_W;
+}
+
+static int db_to_y(float db) {
+    float t = (db - DB_MIN) / (DB_MAX - DB_MIN);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return PLOT_Y + PLOT_H - (int)(t * (float)PLOT_H + 0.5f);
+}
+
+static int read_fiio_theme(void) {
+    FILE *f = fopen(THEME_PATH, "r");
+    if (!f) return 1;
+    int t = 1;
+    if (fscanf(f, "%d", &t) != 1) t = 1;
+    fclose(f);
+    if (t < 0) t = 0;
+    if (t > 6) t = 6;
+    return t;
+}
+
+// Sample the live VU meter's empty background color from page0_snap (just below top bar)
+static uint32_t sample_page0_bg(void) {
+    // Check 3 quiet spots: center-top below topbar (510, 44), far-left (10, 46), far-right (1010, 46)
+    uint32_t c0 = page0_snap[44 * SCR_W + 510] & 0xFFFFFFu;
+    uint32_t c1 = page0_snap[46 * SCR_W + 10]  & 0xFFFFFFu;
+    uint32_t c2 = page0_snap[46 * SCR_W + 1010] & 0xFFFFFFu;
+    if (c1 == c2) return c1;
+    return c0;
+}
+
+static void build_bg_cache(int theme_idx, uint32_t bg_rgb) {
+    cur_theme_idx = theme_idx;
+    cur_bg = bg_rgb;
+    const fiio_palette_t *pal = &k_themes[theme_idx];
+
+    int bgr = (bg_rgb >> 16) & 255, bgg = (bg_rgb >> 8) & 255, bgb = bg_rgb & 255;
+    int luma = (bgr * 299 + bgg * 587 + bgb * 114) / 1000;
+    cur_is_light = (luma > 135);
+
+    uint32_t col_text = cur_is_light ? 0x262A2Eu : 0xD4DCE4u;
+    uint32_t col_sub  = cur_is_light ? 0x5C646Cu : 0x8E98A2u;
+    uint32_t col_grid = cur_is_light ? lerp_rgb(bg_rgb, 0x000000u, 0.16f)
+                                     : lerp_rgb(bg_rgb, 0xFFFFFFu, 0.13f);
+    uint32_t col_base = cur_is_light ? lerp_rgb(bg_rgb, 0x000000u, 0.30f)
+                                     : lerp_rgb(bg_rgb, 0xFFFFFFu, 0.25f);
+
+    for (int i = 0; i < SCR_W * SCR_H; i++) bg_cache[i] = bg_rgb;
+
+    // Clean FiiO SourceHanSans horizontal dB lines (0, 20, 40, 60)
+    static const int db_ticks[] = { 0, -20, -40, -60 };
+    for (size_t i = 0; i < sizeof(db_ticks) / sizeof(db_ticks[0]); i++) {
+        int db = db_ticks[i];
+        int y = db_to_y((float)db);
+        fill_rect(bg_cache, PLOT_X, y, PLOT_W, 1,
+                  db == 0 ? pal->accent : (db == -60 ? col_base : col_grid),
+                  db == 0 ? 110 : 255);
+        char lbl[12];
+        snprintf(lbl, sizeof(lbl), "%d", db == 0 ? 0 : -db);
+        int w = measure_text(&f_sys, 22.0f, lbl);
+        int ly = y - 11;
+        if (ly < TOPBAR_H + 2) ly = TOPBAR_H + 2;
+        draw_text(bg_cache, &f_sys, 22.0f, PLOT_X - 10 - w, ly, lbl,
+                  db == 0 ? pal->accent : col_text, 245);
+    }
+    draw_text(bg_cache, &f_sys, 17.0f, 14, PLOT_Y + PLOT_H + 9, "dB", col_sub, 235);
+
+    // Clean FiiO SourceHanSans vertical Hz ticks & labels
+    static const struct { float hz; const char *lbl; } hz_ticks[] = {
+        { 32, "32" }, { 64, "64" }, { 125, "125" }, { 250, "250" },
+        { 500, "500" }, { 1000, "1k" }, { 2000, "2k" }, { 4000, "4k" },
+        { 8000, "8k" }, { 16000, "16k" }
+    };
+    for (size_t i = 0; i < sizeof(hz_ticks) / sizeof(hz_ticks[0]); i++) {
+        int x = (int)(freq_to_x(hz_ticks[i].hz) + 0.5f);
+        fill_rect(bg_cache, x, PLOT_Y, 1, PLOT_H, col_grid, 140);
+        int w = measure_text(&f_sys, 21.0f, hz_ticks[i].lbl);
+        int lx = x - w / 2;
+        if (lx < PLOT_X) lx = PLOT_X;
+        if (lx + w > SCR_W - 6) lx = SCR_W - 6 - w;
+        draw_text(bg_cache, &f_sys, 21.0f, lx, PLOT_Y + PLOT_H + 8,
+                  hz_ticks[i].lbl, col_text, 245);
+    }
+
+    // L / R legend matching current theme's bar colors
+    fill_rect(bg_cache, 10, 74, 9, 9, pal->l_hi, 255);
+    draw_text(bg_cache, &f_sys, 17.0f, 23, 69, "L", col_text, 240);
+    fill_rect(bg_cache, 10, 124, 9, 9, pal->r_hot, 255);
+    draw_text(bg_cache, &f_sys, 17.0f, 23, 119, "R", col_text, 240);
+
+    // Precompute vertical L/R color ramps for this theme
+    for (int r = 0; r < PLOT_H; r++) {
+        float db = DB_MAX - ((float)r / (float)PLOT_H) * (DB_MAX - DB_MIN);
+        if (db >= -10.0f) {
+            row_col_l[r] = pal->l_hot;
+            row_col_r[r] = pal->r_hot;
+        } else {
+            float t = (db - DB_MIN) / (-10.0f - DB_MIN);
+            if (t < 0.0f) t = 0.0f;
+            row_col_l[r] = lerp_rgb(pal->l_lo, pal->l_hi, t);
+            row_col_r[r] = lerp_rgb(pal->r_lo, pal->r_hi, t);
+        }
+    }
+    col_peak_l = cur_is_light ? pal->l_hi : lerp_rgb(pal->l_hi, 0xFFFFFFu, 0.45f);
+    col_peak_r = cur_is_light ? pal->r_hot : lerp_rgb(pal->r_hot, 0xFFFFFFu, 0.30f);
+}
+
+static void render_spectrum(const float *disp_l, const float *peak_l,
+                            const float *disp_r, const float *peak_r) {
+    memcpy(canvas, bg_cache, sizeof(canvas));
+    copy_live_fiio_topbar(canvas);
+    const fiio_palette_t *pal = &k_themes[cur_theme_idx];
+
+    if (!curve_mode) {
+        const int pair_w = PLOT_W / VIS_BANDS; // 29 px
+        const int sub_w = 10;
+        const int inner_gap = 2;
+        const int y_bot = PLOT_Y + PLOT_H;
+
+        for (int b = 0; b < VIS_BANDS; b++) {
+            int lx = PLOT_X + b * pair_w + 3;
+            int rx = lx + sub_w + inner_gap;
+
+            int yl = db_to_y(disp_l[b]);
+            for (int y = yl; y < y_bot; y++) {
+                uint32_t col = row_col_l[y - PLOT_Y];
+                for (int x = lx; x < lx + sub_w; x++) canvas[y * SCR_W + x] = col;
+            }
+            if (peak_l[b] > DB_MIN + 1.5f) {
+                int yp = db_to_y(peak_l[b]);
+                fill_rect(canvas, lx, yp - 2, sub_w, 2,
+                          (peak_l[b] >= -10.0f) ? pal->l_hot : col_peak_l, 245);
+            }
+
+            int yr = db_to_y(disp_r[b]);
+            for (int y = yr; y < y_bot; y++) {
+                uint32_t col = row_col_r[y - PLOT_Y];
+                for (int x = rx; x < rx + sub_w; x++) canvas[y * SCR_W + x] = col;
+            }
+            if (peak_r[b] > DB_MIN + 1.5f) {
+                int yp = db_to_y(peak_r[b]);
+                fill_rect(canvas, rx, yp - 2, sub_w, 2,
+                          (peak_r[b] >= -10.0f) ? pal->r_hot : col_peak_r, 245);
+            }
+        }
+    } else {
+        int prev_yl = -1, prev_yr = -1;
+        const int y_bot = PLOT_Y + PLOT_H;
+        for (int px = 0; px < PLOT_W; px++) {
+            float pos = ((float)px / (float)(PLOT_W - 1)) * (float)(VIS_BANDS - 1);
+            int b0 = (int)pos;
+            int b1 = (b0 + 1 < VIS_BANDS) ? (b0 + 1) : b0;
+            float frac = pos - (float)b0;
+
+            float dbl = disp_l[b0] * (1.0f - frac) + disp_l[b1] * frac;
+            float dbr = disp_r[b0] * (1.0f - frac) + disp_r[b1] * frac;
+            int x = PLOT_X + px;
+            int yl = db_to_y(dbl);
+            int yr = db_to_y(dbr);
+
+            for (int yy = yl; yy < y_bot; yy++) {
+                float depth = (float)(yy - yl) / (float)(PLOT_H + 1);
+                put_px(canvas, x, yy, row_col_l[yy - PLOT_Y], (int)(55.0f * (1.0f - 0.7f * depth)));
+            }
+            for (int yy = yr; yy < y_bot; yy++) {
+                float depth = (float)(yy - yr) / (float)(PLOT_H + 1);
+                put_px(canvas, x, yy, row_col_r[yy - PLOT_Y], (int)(45.0f * (1.0f - 0.7f * depth)));
+            }
+
+            int y0 = (prev_yl >= 0) ? prev_yl : yl;
+            int lo = y0 < yl ? y0 : yl, hi = y0 > yl ? y0 : yl;
+            for (int yy = lo; yy <= hi + 1; yy++)
+                put_px(canvas, x, yy, (dbl >= -10.0f) ? pal->l_hot : pal->l_hi, 255);
+
+            y0 = (prev_yr >= 0) ? prev_yr : yr;
+            lo = y0 < yr ? y0 : yr; hi = y0 > yr ? y0 : yr;
+            for (int yy = lo; yy <= hi + 1; yy++)
+                put_px(canvas, x, yy, pal->r_hot, 235);
+
+            prev_yl = yl;
+            prev_yr = yr;
+        }
+    }
+}
+
+static void animate_slide(int opening, int swipe_dir) {
+    const int steps = 6;
+    const int body_h = SCR_H - TOPBAR_H;
+    for (int s = 1; s <= steps; s++) {
+        float t = (float)s / (float)steps;
+        float ease = 1.0f - (1.0f - t) * (1.0f - t);
+        int shift = opening ? (int)((1.0f - ease) * body_h) : (int)(ease * body_h);
+        memcpy(anim_frame, canvas, (size_t)TOPBAR_H * SCR_W * 4);
+        for (int by = 0; by < body_h; by++) {
+            int y = TOPBAR_H + by;
+            uint32_t *dst = anim_frame + y * SCR_W;
+            if (swipe_dir < 0) {
+                if (by >= shift) memcpy(dst, canvas + (TOPBAR_H + by - shift) * SCR_W, SCR_W * 4);
+                else             memcpy(dst, page0_snap + y * SCR_W, SCR_W * 4);
+            } else {
+                int cut = body_h - shift;
+                if (by < cut) memcpy(dst, canvas + (TOPBAR_H + by + shift) * SCR_W, SCR_W * 4);
+                else          memcpy(dst, page0_snap + y * SCR_W, SCR_W * 4);
+            }
+        }
+        fb_present(anim_frame);
+        usleep(11000);
+    }
+}
+
+typedef struct { FILE *fp; ino_t ino; off_t pos; } log_tail_t;
+
+static void tail_open(log_tail_t *t, int seek_end) {
+    if (t->fp) { fclose(t->fp); t->fp = NULL; }
+    struct stat sb;
+    if (stat(UI_LOG_PATH, &sb) != 0) return;
+    t->fp = fopen(UI_LOG_PATH, "r");
+    if (!t->fp) return;
+    t->ino = sb.st_ino;
+    if (seek_end) { fseeko(t->fp, 0, SEEK_END); t->pos = ftello(t->fp); }
+    else t->pos = 0;
+}
+
+static void tail_poll_vu(log_tail_t *t, int *vu_on, uint64_t *vu_since_ms) {
+    struct stat sb;
+    if (stat(UI_LOG_PATH, &sb) != 0) return;
+    if (!t->fp || sb.st_ino != t->ino || sb.st_size < t->pos) tail_open(t, t->fp == NULL);
+    if (!t->fp) return;
+    clearerr(t->fp);
+    char line[512];
+    while (fgets(line, sizeof(line), t->fp)) {
+        t->pos = ftello(t->fp);
+        if (strstr(line, "[UI SEND]: 0644000C0001")) { *vu_on = 1; *vu_since_ms = mono_ms(); }
+        else if (strstr(line, "[UI SEND]: 0644000C0000")) { *vu_on = 0; *vu_since_ms = 0; }
+    }
+}
+
+static void seed_vu_state(int *vu_on, uint64_t *vu_since_ms) {
+    FILE *f = fopen(UI_LOG_PATH, "r");
+    if (!f) return;
+    fseeko(f, 0, SEEK_END);
+    off_t sz = ftello(f);
+    if (sz > 32768) fseeko(f, sz - 32768, SEEK_SET);
+    else fseeko(f, 0, SEEK_SET);
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "[UI SEND]: 0644000C0001")) { *vu_on = 1; *vu_since_ms = 1; }
+        else if (strstr(line, "[UI SEND]: 0644000C0000")) { *vu_on = 0; *vu_since_ms = 0; }
+    }
+    fclose(f);
+}
+
+static k15_fft_shm_t *map_fft_shm(void) {
+    int fd = open(FFT_SHM_PATH, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || sb.st_size < (off_t)sizeof(k15_fft_shm_t)) {
+        close(fd);
+        return NULL;
+    }
+    void *m = mmap(NULL, sizeof(k15_fft_shm_t), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return NULL;
+    return (k15_fft_shm_t *)m;
+}
+
+static void close_spec(int animate) {
+    if (!spec_visible) return;
+    if (animate) {
+        snapshot_page0();
+        animate_slide(0, open_swipe_dir);
+    }
+    set_touch_grab(0);
+    fb_pan(0);
+    set_spec_flag(0);
+    spec_visible = 0;
+}
+
+static void sample_bands(const float *src, float *dst) {
+    for (int i = 0; i < VIS_BANDS; i++) {
+        int k0 = i * 2, k1 = k0 + 1;
+        dst[i] = (src[k0] > src[k1]) ? src[k0] : src[k1];
+    }
+}
+
+int main(void) {
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+    signal(SIGHUP, on_sig);
+    signal(SIGPIPE, SIG_IGN);
+
+    set_spec_flag(0);
+    if (fb_init() != 0) return 1;
+    if (!load_font_mmap(&f_sys, FIIO_FONT))
+        load_font_mmap(&f_sys, FALLBACK_FONT);
+    build_bg_cache(read_fiio_theme(), 0x1D1E20u);
+
+    key_fd   = open(KEY_DEV,   O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    touch_fd = open(TOUCH_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+    int vu_on = 0;
+    uint64_t vu_since_ms = 0;
+    seed_vu_state(&vu_on, &vu_since_ms);
+
+    log_tail_t tail = {0};
+    tail_open(&tail, 1);
+
+    k15_fft_shm_t *shm = map_fft_shm();
+    float disp_l[VIS_BANDS], peak_l[VIS_BANDS], disp_r[VIS_BANDS], peak_r[VIS_BANDS];
+    for (int i = 0; i < VIS_BANDS; i++)
+        disp_l[i] = peak_l[i] = disp_r[i] = peak_r[i] = DB_MIN;
+
+    int raw_x = -1, raw_y = -1;
+    int got_abs = 0, down = 0, stroke_started = 0;
+    int start_x = 0, start_y = 0, cur_x = 0, cur_y = 0;
+    int min_y = 0, max_y = 0;
+
+    uint64_t last_draw_ms = 0;
+    uint64_t last_shm_try = 0;
+
+    while (!g_quit) {
+        struct pollfd pfds[2];
+        int n = 0, key_i = -1, touch_i = -1;
+        if (key_fd >= 0)   { key_i = n;   pfds[n].fd = key_fd;   pfds[n].events = POLLIN; n++; }
+        if (touch_fd >= 0) { touch_i = n; pfds[n].fd = touch_fd; pfds[n].events = POLLIN; n++; }
+
+        poll(pfds, (nfds_t)n, spec_visible ? 16 : 60);
+        uint64_t now = mono_ms();
+
+        tail_poll_vu(&tail, &vu_on, &vu_since_ms);
+
+        if (key_i >= 0 && (pfds[key_i].revents & POLLIN)) {
+            struct input_event ev;
+            while (read(key_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                if (ev.type == EV_KEY && ev.value == 1 && ev.code == K15_KEY_MENU) close_spec(0);
+            }
+        }
+
+        if (touch_i >= 0 && (pfds[touch_i].revents & POLLIN)) {
+            struct input_event ev;
+            while (read(touch_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                if (ev.type == EV_ABS) {
+                    if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) { raw_x = ev.value; got_abs = 1; }
+                    else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) { raw_y = ev.value; got_abs = 1; }
+                    else if (ev.code == ABS_MT_TRACKING_ID) down = (ev.value >= 0);
+                } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
+                    down = (ev.value != 0);
+                } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                    if (down && got_abs && raw_x >= 0 && raw_y >= 0) {
+                        int sx = raw_y;
+                        int sy = (PANEL_W - 1) - raw_x;
+                        if (!stroke_started) {
+                            stroke_started = 1;
+                            start_x = cur_x = sx;
+                            start_y = cur_y = min_y = max_y = sy;
+                        } else {
+                            cur_x = sx; cur_y = sy;
+                            if (sy < min_y) min_y = sy;
+                            if (sy > max_y) max_y = sy;
+                        }
+                    } else if (!down && stroke_started) {
+                        stroke_started = 0;
+                        got_abs = 0;
+                        int dx = cur_x - start_x;
+                        int dy = cur_y - start_y;
+                        int up_ex = start_y - min_y;
+                        int dn_ex = max_y - start_y;
+                        int eff_dy = (abs(dy) >= 28) ? dy : (up_ex > dn_ex ? -up_ex : dn_ex);
+                        int adx = abs(dx), ady = abs(eff_dy);
+
+                        if (!spec_visible) {
+                            // Clean tap anywhere on the VU meter body opens FFT with live theme & bg!
+                            if (vu_on && vu_since_ms > 0 && (now - vu_since_ms) >= 200 &&
+                                adx < 24 && ady < 24 && start_y >= TOPBAR_H) {
+                                open_swipe_dir = -1;
+                                snapshot_page0();
+                                int th = read_fiio_theme();
+                                uint32_t bg = sample_page0_bg();
+                                if (th != cur_theme_idx || bg != cur_bg)
+                                    build_bg_cache(th, bg);
+                                set_spec_flag(1);
+                                set_touch_grab(1);
+                                spec_visible = 1;
+                                for (int i = 0; i < VIS_BANDS; i++)
+                                    disp_l[i] = peak_l[i] = disp_r[i] = peak_r[i] = DB_MIN;
+                                render_spectrum(disp_l, peak_l, disp_r, peak_r);
+                                animate_slide(1, open_swipe_dir);
+                                last_draw_ms = mono_ms();
+                            }
+                        } else {
+                            if (adx < 24 && ady < 24) {
+                                curve_mode ^= 1;
+                            } else if (ady >= 36 || adx >= 48) {
+                                open_swipe_dir = (eff_dy > 0) ? -1 : +1;
+                                close_spec(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (spec_visible) {
+            if ((!shm || shm->magic != FFT_MAGIC) && now - last_shm_try >= 300) {
+                last_shm_try = now;
+                if (shm) { munmap(shm, sizeof(k15_fft_shm_t)); shm = NULL; }
+                shm = map_fft_shm();
+            }
+            if (now - last_draw_ms >= 20) {
+                last_draw_ms = now;
+                int fresh = (shm && shm->magic == FFT_MAGIC && (now - shm->ts_ms) < 400);
+                float tl[VIS_BANDS], tr[VIS_BANDS];
+                if (fresh) {
+                    sample_bands(shm->bands_l, tl);
+                    sample_bands(shm->bands_r, tr);
+                } else {
+                    for (int i = 0; i < VIS_BANDS; i++) tl[i] = tr[i] = DB_MIN;
+                }
+
+                for (int i = 0; i < VIS_BANDS; i++) {
+                    float nl = tl[i] < DB_MIN ? DB_MIN : (tl[i] > DB_MAX ? DB_MAX : tl[i]);
+                    float nr = tr[i] < DB_MIN ? DB_MIN : (tr[i] > DB_MAX ? DB_MAX : tr[i]);
+
+                    disp_l[i] = (nl > disp_l[i]) ? nl : (disp_l[i] * 0.60f + nl * 0.40f);
+                    disp_r[i] = (nr > disp_r[i]) ? nr : (disp_r[i] * 0.60f + nr * 0.40f);
+
+                    if (disp_l[i] >= peak_l[i]) peak_l[i] = disp_l[i];
+                    else { peak_l[i] -= 0.55f; if (peak_l[i] < disp_l[i]) peak_l[i] = disp_l[i]; }
+
+                    if (disp_r[i] >= peak_r[i]) peak_r[i] = disp_r[i];
+                    else { peak_r[i] -= 0.55f; if (peak_r[i] < disp_r[i]) peak_r[i] = disp_r[i]; }
+                }
+                render_spectrum(disp_l, peak_l, disp_r, peak_r);
+                fb_present(canvas);
+            }
+        }
+    }
+
+    close_spec(0);
+    free_font(&f_sys);
+    if (tail.fp) fclose(tail.fp);
+    if (shm) munmap(shm, sizeof(k15_fft_shm_t));
+    if (key_fd >= 0) close(key_fd);
+    if (touch_fd >= 0) close(touch_fd);
+    if (fb_mem) munmap(fb_mem, (size_t)(1 + fb_nbuf) * NPIX * 4);
+    if (fb_fd >= 0) close(fb_fd);
+    return 0;
+}

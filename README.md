@@ -1,0 +1,172 @@
+# FiiO K15 — Native Spotify Connect + Stock UI + Stereo FFT (Experimental PoC)
+
+> [!WARNING]
+> **EXPERIMENTAL PROOF OF CONCEPT — USE ENTIRELY AT YOUR OWN RISK.**
+>
+> This repository is an unofficial, independent hobby experiment and proof of concept. It is **not affiliated with, endorsed by, or supported by FiiO Electronics Technology Co., Ltd. or Spotify AB**.
+>
+> **NO WARRANTY / NO LIABILITY:** The software, documentation, and scripts are provided **"AS IS"** without warranty of any kind. The authors and contributors are **not responsible or liable** for any bricked devices, damaged hardware, blown headphones/IEMs/speakers (always test with volume low!), firmware instability, data loss, voided warranties, network exposure, or Spotify account issues. Read [SECURITY.md](SECURITY.md) before proceeding.
+
+---
+
+Native **Spotify Connect** on the **FiiO K15** desktop DAC/headphone amplifier—running standalone on the K15's built-in Linux SoC with **zero firmware flashing**, **native stock FiiO UI integration**, **FiiO IR remote control**, **live analog VU meters**, and a **50 fps stereo L/R Hz/dB FFT spectrum analyzer** styled to match all 7 FiiO system themes.
+
+Tested on FiiO K15 firmware **v159** (Ingenic X2000, Linux `4.4.94`, glibc `2.29`).
+
+## Features
+
+- **100% Zero-Flash & Reversible:** Lives strictly inside `/usr/data/spotify/` (plus `/tmp` and `/dev/shm`). No firmware partitions, rootfs, `mq_ui`, or `mq_player` binaries are ever modified. Rebooting stops it immediately; deleting `/usr/data/spotify/` removes it completely.
+- **Bit-Perfect Native 24-bit Audio Path:** Streams 320 kbps Ogg Vorbis decoded via hard-float `librespot` as native **`S24_3LE` @ 44.1 kHz** directly into `hw:0,4` (the K15's dual AKM AK4497S DACs), automatically managing GPIO `PC28` (SoC → DAC mute/enable) and releasing `hw:0,4` when paused.
+- **Auto-Input Switching:** Hitting Play in Spotify on your phone or laptop automatically switches the K15 to `Streaming` (`INPUT_MODE 7`)—even if it was left on USB DAC, Bluetooth, Optical, or Coaxial—and frees `hw:0,4` if a paused local song was holding it.
+- **Native FiiO Stock UI Integration (`k15-spotbridge`):**
+  - Pushes track title, artist, album, duration, `PCM 44K / 24bit` format, play/pause state, and millisecond progress bar directly into FiiO's native `mq_ui` over the `/ui` POSIX message queue.
+  - Re-encodes Spotify album art to a **240×240 Baseline JPEG** (`/usr/data/fiio/cover.jpg`) so LVGL's TJpgDec renders it crisply without crashing on progressive JPEGs.
+  - Forwards FiiO's **native stock touchscreen controls** (Play/Pause, Next, Previous, and progress bar Seek) directly to `librespot`.
+  - Keeps FiiO's native top bar, volume knob overlay, PEQ, themes, and swipe menus 100% intact.
+- **FiiO IR Remote Control:** Play/Pause (`0xbebb08`), Next (`0xbebb09`), and Previous (`0xbebb07`) on the stock FiiO remote control Spotify directly.
+- **Live Native Dual VU Meters (`k15-vumeter`):** Bit-perfect `S24_3LE` passthrough tap between `librespot` and `aplay` that computes real-time stereo RMS dBFS and feeds FiiO's native dual VU needles via `/ui` (`a644`).
+- **Tap-to-Open 50 fps Stereo L/R Hz/dB FFT Spectrum Analyzer (`k15-spec`):**
+  - Tap anywhere on the stock VU meters to slide open a real-time **32-band stereo L|R split FFT** (`28 Hz – 18 kHz`, `-60..0 dB`) rendered on `/dev/fb0` pages 1–2.
+  - Uses FiiO's exact built-in **`SourceHanSans-Regular.ttc`** font (via read-only `mmap`), preserves FiiO's **live native top bar** (live volume, EQ, input, LAN), and automatically follows all **7 FiiO system themes** (both dark and light).
+  - Tap inside the FFT to toggle between **Stereo Split Bars** and **Dual Stereo Curves**; swipe any direction (or press Menu) to slide back to the VU meter.
+  - FFT math turns off automatically when closed (zero idle CPU).
+
+---
+
+## Architecture
+
+```text
+Phone / Laptop (Spotify App)
+         │  Spotify Connect (mDNS / LAN)
+         ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ FiiO K15 (Ingenic X2000 MIPS32r2 FP64 NaN-2008, Linux 4.4.94)           │
+│                                                                         │
+│  librespot (q2-librespot, Linux 4.4 clock_gettime patched)              │
+│   ├── stdout (S24_3LE 44.1kHz) ──▶ k15-vumeter ──▶ aplay (-D hw:0,4)    │
+│   │                                  │    │            └──▶ Dual AK4497S│
+│   │                                  │    └──▶ /dev/shm/k15-fft.bin     │
+│   │                                  │            (50fps L/R 1024-FFT)  │
+│   │                                  └──▶ /ui mq (a644 VU needles)      │
+│   │                                                                     │
+│   ├── /tmp/k15-spotify.state (+.jpg) ──▶ k15-spotbridge                 │
+│   │                                        ├──▶ /ui mq (a202/a103/aa05) │
+│   │                                        │      └──▶ stock mq_ui      │
+│   │  ◀── /tmp/k15-spotify.sock (p/n/b/S) ──┤                            │
+│   │                                        ├──◀ fiio_ui.log (touch UI)  │
+│   │                                        └──◀ /dev/input/event0 (IR)  │
+│   │                                                                     │
+│   └── /dev/shm/k15-fft.bin + /dev/fb0 (pages 1–2) ◀── k15-spec          │
+│         (tap stock VU meter to open; swipe to return to page 0)         │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+For full protocol details, ABI notes, and the MIPS32 binary patch writeup, see [docs/TECHNICAL.md](docs/TECHNICAL.md).
+
+---
+
+## Prerequisites
+
+- **FiiO K15** on your local network (tested on firmware **v159**; check *Settings → Network* for its IP address).
+- **Spotify Premium** account (required by `librespot` for Spotify Connect).
+- **Build machine** (Windows, Linux, or macOS) with:
+  - **Python 3.10+** (used for `patch_librespot.py` and the pure-Python `adb-shell` deployer)
+  - **Zig** (tested with Zig `0.17.1`; `build.ps1` / `build.sh` can use an installed `zig` or download a portable copy automatically—no Docker or WSL needed!)
+  - Internet access during build to fetch `stb_image.h`, `stb_image_write.h`, `stb_truetype.h`, and the upstream [`DiamondBond/q2-librespot`](https://github.com/DiamondBond/q2-librespot/releases) release zip (this repo redistributes **no** FiiO proprietary files and **no** prebuilt third-party binaries).
+
+---
+
+## Quick Start
+
+### 1. Clone & Build
+
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/Bepsiii/fiio-k15-spotify-connect.git
+cd fiio-k15-spotify-connect
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+**Linux / macOS:**
+```bash
+git clone https://github.com/Bepsiii/fiio-k15-spotify-connect.git
+cd fiio-k15-spotify-connect
+./build.sh
+```
+
+This builds all 4 static MIPS32r2 FP64 NaN-2008 binaries (`k15-spotctl`, `k15-spotbridge`, `k15-vumeter`, `k15-spec`) and patches `q2-librespot` into `out/`.
+
+### 2. Deploy to Your K15 (Zero-Flash)
+
+Set `K15_HOST` to your K15's IP address (*Settings → Network* on the K15), then install:
+
+**Windows (PowerShell):**
+```powershell
+$env:K15_HOST = "192.168.1.50"
+powershell -ExecutionPolicy Bypass -File .\deploy.ps1 install
+```
+
+**Linux / macOS:**
+```bash
+export K15_HOST=192.168.1.50
+./deploy.sh install
+```
+
+> [!TIP]
+> Start with **low volume** on your K15 the first time you cast!
+
+### 3. Cast & Enjoy
+
+1. Open Spotify on your phone or laptop (same network) → **Devices / Connect** → select **FiiO K15**.
+2. Hit Play—your K15 automatically switches to `Streaming`, displays the cover art & track metadata on FiiO's native UI, and plays 24-bit `S24_3LE` audio through the AK4497S DACs.
+3. Once running, **your PC can stay completely off**.
+
+### Day-to-Day Controls
+
+| Where | Action | Result |
+|---|---|---|
+| **Stock Streaming Screen** | Tap Prev / Play-Pause / Next, or drag progress bar | Controls Spotify directly |
+| **FiiO IR Remote** | Play/Pause, Next, Previous | Controls Spotify directly (even from other screens) |
+| **Stock VU Meter Screen** | **Tap** anywhere below the top bar | Slides open the 50 fps Stereo L/R Hz/dB FFT |
+| **FFT Screen** | **Tap** anywhere | Toggles Stereo Split Bars ↔ Stereo Dual Curves |
+| **FFT Screen** | **Swipe** (any direction) or press **Menu** | Slides back to the stock VU meter |
+
+### Managing / Uninstalling
+
+```powershell
+# Restart after a K15 reboot or power outage:
+.\deploy.ps1 start
+
+# Check running processes, RAM, and logs:
+.\deploy.ps1 status
+
+# Stop without deleting files:
+.\deploy.ps1 stop
+
+# Completely remove /usr/data/spotify/ (100% back to stock):
+.\deploy.ps1 uninstall
+```
+*(Same subcommands work with `./deploy.sh` on Linux/macOS.)*
+
+---
+
+## Known Limitations
+
+- **Does not auto-start after a full K15 reboot:** By design, no firmware or init scripts are modified. If the K15 loses power or reboots, run `deploy.ps1 start` / `deploy.sh start` once (takes ~2 seconds).
+- **Top-left icon reads `ROON`:** `k15-spotbridge` reports `"work_mode": "ROON"` to FiiO's stock `mq_ui` because that is the stock Streaming work mode that enables all four native transport controls (Previous, Play/Pause, Next, and Seek).
+- **Liked Songs / large playlist track selection bug (upstream `librespot`):** In `librespot 0.8.0` ([librespot #1849](https://github.com/librespot-org/librespot/issues/1849)), tapping a track deep inside a large Liked Songs list from the mobile Spotify app may start from the first track instead (`Failed to resolve index by Some(Uri(""))`). **Workaround:** use **Add to Queue** on the track or start playback from an album/desktop client until upstream merges a fix.
+- **No lossless Spotify (24-bit/44.1 kHz FLAC):** Upstream `librespot` supports up to 320 kbps Ogg Vorbis (decoded and dithered to native 24-bit `S24_3LE` for the K15's DAC). Spotify's official headless *Soloist* client does not ship MIPS binaries.
+
+---
+
+## Credits & Acknowledgements
+
+This project builds on the awesome reverse-engineering and open-source work of others:
+
+- **[`aundhe1m/fiio-k15-doom`](https://github.com/aundhe1m/fiio-k15-doom)** — Documented the FiiO K15's Ingenic X2000 ABI (`MIPS32r2, o32, FP64, NaN-2008`), `/dev/fb0` 3-page layout, `axs_ts` touch mapping, `hw:0,4` `S24_3LE` audio sink, GPIO `PC28` DAC enable, `/player` POSIX message queue input switching, and stock ADB access.
+- **[`DiamondBond/q2-librespot`](https://github.com/DiamondBond/q2-librespot)** & **[`librespot-org/librespot`](https://github.com/librespot-org/librespot)** — Hard-float Ingenic X2000 `librespot` build with `--control-socket` and `--status-file` (plus automatic cover fetching).
+- **[`nothings/stb`](https://github.com/nothings/stb)** — `stb_image.h`, `stb_image_write.h`, and `stb_truetype.h` (MIT / Public Domain).
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
