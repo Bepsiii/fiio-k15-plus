@@ -28,6 +28,7 @@
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
+#include "k15_lights.h"
 
 #define PANEL_W 240
 #define PANEL_H 1020
@@ -115,6 +116,12 @@ static int touch_grabbed = 0;
 static int spec_visible = 0;
 static int open_swipe_dir = -1;
 static int curve_mode = 0;
+static int lights_mode = 0;
+static int lights_scanning = 0;
+static lights_cfg_t g_lcfg;
+static uint8_t g_ui_c1[3] = { 0, 140, 255 };
+static uint8_t g_ui_c2[3] = { 80, 200, 255 };
+static uint64_t last_color_read_ms = 0;
 
 static uint32_t canvas[SCR_W * SCR_H];
 static uint32_t bg_cache[SCR_W * SCR_H];
@@ -177,6 +184,66 @@ static void fill_rect(uint32_t *buf, int x, int y, int w, int h, uint32_t c, int
     for (int j = y0; j < y1; j++)
         for (int i = x0; i < x1; i++)
             put_px(buf, i, j, c, a);
+}
+
+static void fill_rrect(uint32_t *buf, int x, int y, int w, int h, int r, uint32_t c, int a) {
+    if (r < 0) r = 0;
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    for (int j = 0; j < h; j++) {
+        int dy = (j < r) ? (r - j - 1) : ((j >= h - r) ? (j - (h - r)) : 0);
+        int inset = 0;
+        if (dy > 0) {
+            float dx = sqrtf((float)(r * r - dy * dy));
+            inset = r - (int)(dx + 0.5f);
+            if (inset < 0) inset = 0;
+        }
+        int py = y + j;
+        if ((unsigned)py >= SCR_H) continue;
+        int x0 = x + inset;
+        int x1 = x + w - inset;
+        if (x0 < 0) x0 = 0;
+        if (x1 > SCR_W) x1 = SCR_W;
+        for (int px = x0; px < x1; px++) put_px(buf, px, py, c, a);
+    }
+}
+
+static void stroke_rrect(uint32_t *buf, int x, int y, int w, int h, int r, uint32_t c, int a) {
+    if (r < 0) r = 0;
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    for (int j = 0; j < h; j++) {
+        int dy = (j < r) ? (r - j - 1) : ((j >= h - r) ? (j - (h - r)) : 0);
+        int inset = 0;
+        if (dy > 0) {
+            float dx = sqrtf((float)(r * r - dy * dy));
+            inset = r - (int)(dx + 0.5f);
+            if (inset < 0) inset = 0;
+        }
+        int py = y + j;
+        if ((unsigned)py >= SCR_H) continue;
+        if (j == 0 || j == h - 1) {
+            for (int px = x + inset; px < x + w - inset; px++) put_px(buf, px, py, c, a);
+        } else {
+            put_px(buf, x + inset, py, c, a);
+            put_px(buf, x + w - inset - 1, py, c, a);
+        }
+    }
+}
+
+static void fill_circle(uint32_t *buf, int cx, int cy, int r, uint32_t c, int a) {
+    int r2 = r * r;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            if (dx * dx + dy * dy <= r2) put_px(buf, cx + dx, cy + dy, c, a);
+        }
+    }
+}
+
+static void refresh_ui_colors(uint64_t now) {
+    if (now - last_color_read_ms < 500) return;
+    last_color_read_ms = now;
+    lights_read_colors(g_ui_c1, g_ui_c2);
 }
 
 // ---- Font loading via read-only mmap (handles 21 MB SourceHanSans .ttc with ~0 RAM) ----
@@ -504,6 +571,292 @@ static void render_spectrum(const float *disp_l, const float *peak_l,
             prev_yr = yr;
         }
     }
+
+    // Dedicated theme-matched "Lights" pill button in top-right of FFT
+    uint32_t pill_bg  = cur_is_light ? lerp_rgb(cur_bg, 0x000000u, 0.08f)
+                                     : lerp_rgb(cur_bg, 0xFFFFFFu, 0.12f);
+    uint32_t pill_bd  = cur_is_light ? lerp_rgb(cur_bg, 0x000000u, 0.30f)
+                                     : lerp_rgb(cur_bg, 0xFFFFFFu, 0.32f);
+    uint32_t pill_txt = cur_is_light ? 0x1A1E22u : 0xF0F4F8u;
+    fill_rrect(canvas, 874, 46, 132, 38, 12, pill_bg, 235);
+    stroke_rrect(canvas, 874, 46, 132, 38, 12, pill_bd, 245);
+    uint32_t c1_u32 = rgb_u32(g_ui_c1[0], g_ui_c1[1], g_ui_c1[2]);
+    uint32_t c2_u32 = rgb_u32(g_ui_c2[0], g_ui_c2[1], g_ui_c2[2]);
+    fill_circle(canvas, 894, 65, 7, c1_u32, 255);
+    fill_circle(canvas, 906, 65, 6, c2_u32, 235);
+    draw_text(canvas, &f_sys, 22.0f, 922, 53, "Lights", pill_txt, 255);
+}
+
+static void draw_centered_text(uint32_t *buf, float px_h, int x, int y, int w, int h,
+                               const char *s, uint32_t col, int a) {
+    int tw = measure_text(&f_sys, px_h, s);
+    int tx = x + (w - tw) / 2;
+    int ty = y + (h - (int)px_h) / 2 - 1;
+    draw_text(buf, &f_sys, px_h, tx, ty, s, col, a);
+}
+
+static void stroke_rrect_thick(uint32_t *buf, int x, int y, int w, int h, int r, uint32_t c, int a) {
+    stroke_rrect(buf, x, y, w, h, r, c, a);
+    stroke_rrect(buf, x + 1, y + 1, w - 2, h - 2, r > 1 ? r - 1 : 0, c, a);
+}
+
+static const char *ip_last_octet(const char *ip) {
+    const char *dot = strrchr(ip, '.');
+    return dot ? dot : ip;
+}
+
+static void render_lights_ui(void) {
+    for (int i = 0; i < SCR_W * SCR_H; i++) canvas[i] = cur_bg;
+    copy_live_fiio_topbar(canvas);
+
+    const fiio_palette_t *pal = &k_themes[cur_theme_idx];
+    uint32_t btn_bg  = cur_is_light ? lerp_rgb(cur_bg, 0x000000u, 0.09f)
+                                    : lerp_rgb(cur_bg, 0xFFFFFFu, 0.09f);
+    uint32_t border  = cur_is_light ? lerp_rgb(cur_bg, 0x000000u, 0.28f)
+                                    : lerp_rgb(cur_bg, 0xFFFFFFu, 0.24f);
+    uint32_t col_txt = cur_is_light ? 0x161A1Eu : 0xF2F6FAu;
+    uint32_t col_sub = cur_is_light ? 0x4E565Eu : 0xA4AEB8u;
+    uint32_t acc     = pal->accent;
+    int ar = (acc >> 16) & 255, ag = (acc >> 8) & 255, ab = acc & 255;
+    int acc_luma = (ar * 299 + ag * 587 + ab * 114) / 1000;
+    uint32_t acc_txt = (acc_luma > 155) ? 0x121416u : 0xFFFFFFu;
+
+    uint32_t c1_u32 = rgb_u32(g_ui_c1[0], g_ui_c1[1], g_ui_c1[2]);
+    uint32_t c2_u32 = rgb_u32(g_ui_c2[0], g_ui_c2[1], g_ui_c2[2]);
+
+    // Subtle vertical divider between Left (Knobs) and Right (Govee)
+    fill_rect(canvas, 464, 52, 2, 174, border, 150);
+
+    // ================= LEFT SIDE: KNOBS (x=16..456) =================
+
+    // Row 1 (y=48..112, h=64): [< FFT] [Knobs: ON] [Live C1/C2 Swatch]
+    fill_rrect(canvas, 16, 48, 112, 64, 12, btn_bg, 255);
+    stroke_rrect_thick(canvas, 16, 48, 112, 64, 12, border, 255);
+    draw_centered_text(canvas, 25.0f, 16, 48, 112, 64, "< FFT", col_txt, 255);
+
+    fill_rrect(canvas, 140, 48, 226, 64, 12, g_lcfg.knob_enable ? acc : btn_bg, 255);
+    stroke_rrect_thick(canvas, 140, 48, 226, 64, 12, g_lcfg.knob_enable ? acc : border, 255);
+    draw_centered_text(canvas, 26.0f, 140, 48, 226, 64,
+                       g_lcfg.knob_enable ? "Knobs: ON" : "Knobs: OFF",
+                       g_lcfg.knob_enable ? acc_txt : col_txt, 255);
+
+    // Live song Primary (top) / Accent (bottom) color swatch
+    fill_rrect(canvas, 378, 48, 78, 32, 8, c1_u32, 255);
+    fill_rrect(canvas, 378, 80, 78, 32, 8, c2_u32, 255);
+    fill_rect(canvas, 378, 72, 78, 16, lerp_rgb(c1_u32, c2_u32, 0.5f), 255);
+    stroke_rrect_thick(canvas, 378, 48, 78, 64, 10, border, 255);
+
+    // Row 2 (y=124..228, h=104): 3 large Knob Mode tiles with live color preview bar
+    static const char *mode_lbl[3] = { "Combined", "Split", "Primary" };
+    for (int m = 0; m < 3; m++) {
+        int bx = 16 + m * 150;
+        int bw = 140, bh = 104;
+        int active = g_lcfg.knob_enable && (g_lcfg.knob_mode == m);
+        uint32_t bg = active ? lerp_rgb(cur_bg, acc, cur_is_light ? 0.22f : 0.28f) : btn_bg;
+        fill_rrect(canvas, bx, 124, bw, bh, 12, bg, 255);
+        stroke_rrect_thick(canvas, bx, 124, bw, bh, 12, active ? acc : border, 255);
+        draw_centered_text(canvas, 24.0f, bx, 134, bw, 50, mode_lbl[m], col_txt, 255);
+
+        // Mini live LED preview strip (y=194..212, w=108)
+        int px = bx + 16, py = 194, pw = 108, ph = 18;
+        if (m == KNOB_MODE_COMBINED) {
+            for (int k = 0; k < pw; k++) {
+                float t = (float)k / (float)(pw - 1);
+                fill_rect(canvas, px + k, py, 1, ph, lerp_rgb(c1_u32, c2_u32, t), 255);
+            }
+        } else if (m == KNOB_MODE_SPLIT) {
+            fill_rect(canvas, px, py, pw / 2 - 2, ph, c1_u32, 255);
+            fill_rect(canvas, px + pw / 2 + 2, py, pw / 2 - 2, ph, c2_u32, 255);
+        } else {
+            fill_rect(canvas, px, py, pw, ph, c1_u32, 255);
+        }
+        stroke_rrect(canvas, px, py, pw, ph, 3, border, 220);
+    }
+
+    // ================= RIGHT SIDE: GOVEE (x=476..1004) =================
+
+    // Row 1 (y=48..112, h=64): [Govee: ON] [Scan]
+    fill_rrect(canvas, 476, 48, 362, 64, 12, g_lcfg.govee_enable ? acc : btn_bg, 255);
+    stroke_rrect_thick(canvas, 476, 48, 362, 64, 12, g_lcfg.govee_enable ? acc : border, 255);
+    draw_centered_text(canvas, 26.0f, 476, 48, 362, 64,
+                       g_lcfg.govee_enable ? "Govee: ON (if lit)" : "Govee: OFF",
+                       g_lcfg.govee_enable ? acc_txt : col_txt, 255);
+
+    fill_rrect(canvas, 850, 48, 154, 64, 12, btn_bg, 255);
+    stroke_rrect_thick(canvas, 850, 48, 154, 64, 12, border, 255);
+    draw_centered_text(canvas, 25.0f, 850, 48, 154, 64,
+                       lights_scanning ? "Scan..." : "Scan", col_txt, 255);
+
+    // Row 2 (y=124..228, h=104): Big Govee device tiles
+    if (g_lcfg.govee_count == 0) {
+        fill_rrect(canvas, 476, 124, 528, 104, 12, btn_bg, 255);
+        stroke_rrect_thick(canvas, 476, 124, 528, 104, 12, border, 255);
+        draw_centered_text(canvas, 24.0f, 476, 124, 528, 104,
+                           lights_scanning ? "Scanning LAN for Govee..."
+                                           : "Tap Scan to find Govee lights",
+                           col_sub, 250);
+    } else if (g_lcfg.govee_count <= 2) {
+        // Large side-by-side cards (huge 30px SKU + clear power dot + SYNCED badge)
+        int n = g_lcfg.govee_count;
+        int gw = (n == 1) ? 528 : 258;
+        int gh = 104;
+        for (int i = 0; i < n; i++) {
+            int gx = 476 + i * 270;
+            int gy = 124;
+            const govee_dev_t *g = &g_lcfg.govee[i];
+            int sel = g->enabled && g_lcfg.govee_enable;
+            uint32_t gbg = sel ? lerp_rgb(cur_bg, acc, cur_is_light ? 0.22f : 0.28f) : btn_bg;
+
+            fill_rrect(canvas, gx, gy, gw, gh, 12, gbg, 255);
+            stroke_rrect_thick(canvas, gx, gy, gw, gh, 12, sel ? acc : border, 255);
+
+            // Top: Big SKU (30px) + Power dot & ON/OFF (22px)
+            draw_text(canvas, &f_sys, 30.0f, gx + 16, gy + 14, g->sku, col_txt, 255);
+
+            uint32_t dot_col = (g->power_on == 1) ? 0x38E06Cu
+                             : (g->power_on == 0 ? 0x7A828Au : 0xD0A838u);
+            const char *pwr_lbl = (g->power_on == 1) ? "ON"
+                                : (g->power_on == 0 ? "OFF" : "?");
+            fill_circle(canvas, gx + gw - 74, gy + 31, 8, dot_col, 255);
+            draw_text(canvas, &f_sys, 22.0f, gx + gw - 58, gy + 18, pwr_lbl,
+                      (g->power_on == 1) ? 0x38E06Cu : col_sub, 255);
+
+            // Bottom: Big Sync pill + short IP suffix (.72 / .150)
+            fill_rrect(canvas, gx + 16, gy + 58, 122, 34, 9,
+                       g->enabled ? acc : border, 255);
+            draw_centered_text(canvas, 21.0f, gx + 16, gy + 58, 122, 34,
+                               g->enabled ? "SYNCED" : "SKIP",
+                               g->enabled ? acc_txt : col_txt, 255);
+
+            const char *tail_ip = ip_last_octet(g->ip);
+            int iw = measure_text(&f_sys, 21.0f, tail_ip);
+            draw_text(canvas, &f_sys, 21.0f, gx + gw - 16 - iw, gy + 64, tail_ip, col_sub, 245);
+        }
+    } else {
+        // 3-4 devices: clean 2x2 grid with 22px SKU + power dot + accent fill
+        int show = g_lcfg.govee_count > 4 ? 4 : g_lcfg.govee_count;
+        for (int i = 0; i < show; i++) {
+            int gx = 476 + (i % 2) * 270;
+            int gy = 124 + (i / 2) * 56;
+            int gw = 258, gh = 48;
+            const govee_dev_t *g = &g_lcfg.govee[i];
+            int sel = g->enabled && g_lcfg.govee_enable;
+            uint32_t gbg = sel ? acc : btn_bg;
+
+            fill_rrect(canvas, gx, gy, gw, gh, 10, gbg, 255);
+            stroke_rrect_thick(canvas, gx, gy, gw, gh, 10, sel ? acc : border, 255);
+
+            uint32_t dot_col = (g->power_on == 1) ? 0x38E06Cu
+                             : (g->power_on == 0 ? 0x7A828Au : 0xD0A838u);
+            fill_circle(canvas, gx + 18, gy + 24, 7, dot_col, 255);
+            draw_text(canvas, &f_sys, 23.0f, gx + 34, gy + 11, g->sku,
+                      sel ? acc_txt : col_txt, 255);
+            const char *st = g->enabled ? "ON" : "OFF";
+            int sw = measure_text(&f_sys, 20.0f, st);
+            draw_text(canvas, &f_sys, 20.0f, gx + gw - 14 - sw, gy + 13, st,
+                      sel ? acc_txt : col_sub, 250);
+        }
+    }
+}
+
+static int in_box(int x, int y, int bx, int by, int bw, int bh) {
+    return (x >= bx && x < bx + bw && y >= by && y < by + bh);
+}
+
+static void enter_lights_ui(void) {
+    lights_mode = 1;
+    lights_load_cfg(&g_lcfg);
+    lights_read_colors(g_ui_c1, g_ui_c2);
+    if (g_lcfg.govee_count == 0) {
+        lights_scanning = 1;
+        render_lights_ui();
+        fb_present(canvas);
+        govee_scan_and_merge(&g_lcfg, 1400);
+        lights_save_cfg(&g_lcfg);
+        lights_scanning = 0;
+    } else {
+        render_lights_ui();
+        fb_present(canvas);
+        govee_query_status(&g_lcfg, 350);
+    }
+    render_lights_ui();
+    fb_present(canvas);
+}
+
+static void handle_lights_tap(int x, int y) {
+    // < FFT back button
+    if (in_box(x, y, 10, 44, 124, 72)) {
+        lights_mode = 0;
+        return;
+    }
+    // Knobs: ON / OFF
+    if (in_box(x, y, 136, 44, 234, 72)) {
+        g_lcfg.knob_enable ^= 1;
+        lights_save_cfg(&g_lcfg);
+        render_lights_ui();
+        fb_present(canvas);
+        return;
+    }
+    // 3 large Knob Mode tiles (Combined / Split / Primary)
+    for (int m = 0; m < 3; m++) {
+        if (in_box(x, y, 14 + m * 150, 120, 144, 112)) {
+            g_lcfg.knob_mode = m;
+            g_lcfg.knob_enable = 1;
+            lights_save_cfg(&g_lcfg);
+            render_lights_ui();
+            fb_present(canvas);
+            return;
+        }
+    }
+    // Govee: ON / OFF master toggle
+    if (in_box(x, y, 472, 44, 370, 72)) {
+        g_lcfg.govee_enable ^= 1;
+        lights_save_cfg(&g_lcfg);
+        render_lights_ui();
+        fb_present(canvas);
+        return;
+    }
+    // Scan button
+    if (in_box(x, y, 846, 44, 162, 72)) {
+        lights_scanning = 1;
+        render_lights_ui();
+        fb_present(canvas);
+        govee_scan_and_merge(&g_lcfg, 1600);
+        lights_save_cfg(&g_lcfg);
+        lights_scanning = 0;
+        render_lights_ui();
+        fb_present(canvas);
+        return;
+    }
+    // Individual Govee light tiles
+    if (g_lcfg.govee_count > 0 && g_lcfg.govee_count <= 2) {
+        int n = g_lcfg.govee_count;
+        int gw = (n == 1) ? 528 : 258;
+        for (int i = 0; i < n; i++) {
+            if (in_box(x, y, 476 + i * 270, 122, gw, 108)) {
+                g_lcfg.govee[i].enabled ^= 1;
+                if (g_lcfg.govee[i].enabled) g_lcfg.govee_enable = 1;
+                lights_save_cfg(&g_lcfg);
+                render_lights_ui();
+                fb_present(canvas);
+                return;
+            }
+        }
+    } else if (g_lcfg.govee_count > 2) {
+        int show = g_lcfg.govee_count > 4 ? 4 : g_lcfg.govee_count;
+        for (int i = 0; i < show; i++) {
+            int gx = 476 + (i % 2) * 270;
+            int gy = 124 + (i / 2) * 56;
+            if (in_box(x, y, gx, gy, 258, 50)) {
+                g_lcfg.govee[i].enabled ^= 1;
+                if (g_lcfg.govee[i].enabled) g_lcfg.govee_enable = 1;
+                lights_save_cfg(&g_lcfg);
+                render_lights_ui();
+                fb_present(canvas);
+                return;
+            }
+        }
+    }
 }
 
 static void animate_slide(int opening, int swipe_dir) {
@@ -597,6 +950,7 @@ static void close_spec(int animate) {
     fb_pan(0);
     set_spec_flag(0);
     spec_visible = 0;
+    lights_mode = 0;
 }
 
 static void sample_bands(const float *src, float *dst) {
@@ -712,7 +1066,13 @@ int main(void) {
                             }
                         } else {
                             if (adx < 24 && ady < 24) {
-                                curve_mode ^= 1;
+                                if (lights_mode) {
+                                    handle_lights_tap(start_x, start_y);
+                                } else if (in_box(start_x, start_y, 864, 42, 152, 50)) {
+                                    enter_lights_ui();
+                                } else {
+                                    curve_mode ^= 1;
+                                }
                             } else if (ady >= 36 || adx >= 48) {
                                 open_swipe_dir = (eff_dy > 0) ? -1 : +1;
                                 close_spec(1);
@@ -724,37 +1084,46 @@ int main(void) {
         }
 
         if (spec_visible) {
-            if ((!shm || shm->magic != FFT_MAGIC) && now - last_shm_try >= 300) {
-                last_shm_try = now;
-                if (shm) { munmap(shm, sizeof(k15_fft_shm_t)); shm = NULL; }
-                shm = map_fft_shm();
-            }
-            if (now - last_draw_ms >= 20) {
-                last_draw_ms = now;
-                int fresh = (shm && shm->magic == FFT_MAGIC && (now - shm->ts_ms) < 400);
-                float tl[VIS_BANDS], tr[VIS_BANDS];
-                if (fresh) {
-                    sample_bands(shm->bands_l, tl);
-                    sample_bands(shm->bands_r, tr);
-                } else {
-                    for (int i = 0; i < VIS_BANDS; i++) tl[i] = tr[i] = DB_MIN;
+            refresh_ui_colors(now);
+            if (lights_mode) {
+                if (now - last_draw_ms >= 200) {
+                    last_draw_ms = now;
+                    render_lights_ui();
+                    fb_present(canvas);
                 }
-
-                for (int i = 0; i < VIS_BANDS; i++) {
-                    float nl = tl[i] < DB_MIN ? DB_MIN : (tl[i] > DB_MAX ? DB_MAX : tl[i]);
-                    float nr = tr[i] < DB_MIN ? DB_MIN : (tr[i] > DB_MAX ? DB_MAX : tr[i]);
-
-                    disp_l[i] = (nl > disp_l[i]) ? nl : (disp_l[i] * 0.60f + nl * 0.40f);
-                    disp_r[i] = (nr > disp_r[i]) ? nr : (disp_r[i] * 0.60f + nr * 0.40f);
-
-                    if (disp_l[i] >= peak_l[i]) peak_l[i] = disp_l[i];
-                    else { peak_l[i] -= 0.55f; if (peak_l[i] < disp_l[i]) peak_l[i] = disp_l[i]; }
-
-                    if (disp_r[i] >= peak_r[i]) peak_r[i] = disp_r[i];
-                    else { peak_r[i] -= 0.55f; if (peak_r[i] < disp_r[i]) peak_r[i] = disp_r[i]; }
+            } else {
+                if ((!shm || shm->magic != FFT_MAGIC) && now - last_shm_try >= 300) {
+                    last_shm_try = now;
+                    if (shm) { munmap(shm, sizeof(k15_fft_shm_t)); shm = NULL; }
+                    shm = map_fft_shm();
                 }
-                render_spectrum(disp_l, peak_l, disp_r, peak_r);
-                fb_present(canvas);
+                if (now - last_draw_ms >= 20) {
+                    last_draw_ms = now;
+                    int fresh = (shm && shm->magic == FFT_MAGIC && (now - shm->ts_ms) < 400);
+                    float tl[VIS_BANDS], tr[VIS_BANDS];
+                    if (fresh) {
+                        sample_bands(shm->bands_l, tl);
+                        sample_bands(shm->bands_r, tr);
+                    } else {
+                        for (int i = 0; i < VIS_BANDS; i++) tl[i] = tr[i] = DB_MIN;
+                    }
+
+                    for (int i = 0; i < VIS_BANDS; i++) {
+                        float nl = tl[i] < DB_MIN ? DB_MIN : (tl[i] > DB_MAX ? DB_MAX : tl[i]);
+                        float nr = tr[i] < DB_MIN ? DB_MIN : (tr[i] > DB_MAX ? DB_MAX : tr[i]);
+
+                        disp_l[i] = (nl > disp_l[i]) ? nl : (disp_l[i] * 0.60f + nl * 0.40f);
+                        disp_r[i] = (nr > disp_r[i]) ? nr : (disp_r[i] * 0.60f + nr * 0.40f);
+
+                        if (disp_l[i] >= peak_l[i]) peak_l[i] = disp_l[i];
+                        else { peak_l[i] -= 0.55f; if (peak_l[i] < disp_l[i]) peak_l[i] = disp_l[i]; }
+
+                        if (disp_r[i] >= peak_r[i]) peak_r[i] = disp_r[i];
+                        else { peak_r[i] -= 0.55f; if (peak_r[i] < disp_r[i]) peak_r[i] = disp_r[i]; }
+                    }
+                    render_spectrum(disp_l, peak_l, disp_r, peak_r);
+                    fb_present(canvas);
+                }
             }
         }
     }

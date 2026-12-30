@@ -33,6 +33,7 @@
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
+#include "k15_lights.h"
 
 #define STATE_PATH   "/tmp/k15-spotify.state"
 #define COVER_SRC    "/tmp/k15-spotify.state.jpg"
@@ -93,14 +94,21 @@ static void send_spot_cmd(const char *cmd) {
     close(fd);
 }
 
-static int query_input_mode(void) {
-    FILE *p = popen("sqlite3 'file:/usr/data/fiio/db/sysconfig.db?immutable=1' 'select INPUT_MODE from SYSCONFIG;' 2>/dev/null", "r");
+static int query_sysconfig(int *input_mode, int *rgb_level) {
+    FILE *p = popen("sqlite3 'file:/usr/data/fiio/db/sysconfig.db?immutable=1' 'select INPUT_MODE, RGB_LEVEL from SYSCONFIG;' 2>/dev/null", "r");
     if (!p) return -1;
-    char buf[32] = "";
-    int val = -1;
-    if (fgets(buf, sizeof(buf), p)) val = atoi(buf);
+    char buf[64] = "";
+    int rc = -1;
+    if (fgets(buf, sizeof(buf), p)) {
+        int m = -1, lv = 5;
+        if (sscanf(buf, "%d|%d", &m, &lv) >= 1) {
+            if (input_mode && m >= 0) *input_mode = m;
+            if (rgb_level && lv >= 0 && lv <= 5) *rgb_level = lv;
+            rc = 0;
+        }
+    }
     pclose(p);
-    return val;
+    return rc;
 }
 
 static void read_state(spot_state_t *st) {
@@ -196,6 +204,165 @@ static void push_progress(uint32_t pos_ms) {
     mq_send_str("/ui", msg);
 }
 
+// Perceptual 2-color vibrant extractor from decoded 240x240 RGB album art
+static uint8_t g_album_c1[3] = { 0, 140, 255 };
+static uint8_t g_album_c2[3] = { 0, 140, 255 };
+static int g_album_colors_valid = 0;
+static int g_album_colors_dirty = 0;
+
+static void rgb_to_hsv(float r, float g, float b, float *h, float *s, float *v) {
+    float mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    float mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    float d = mx - mn;
+    *v = mx;
+    *s = (mx > 1e-5f) ? (d / mx) : 0.0f;
+    if (d < 1e-5f) { *h = 0.0f; return; }
+    if (mx == r)      *h = 60.0f * fmodf((g - b) / d + 6.0f, 6.0f);
+    else if (mx == g) *h = 60.0f * ((b - r) / d + 2.0f);
+    else              *h = 60.0f * ((r - g) / d + 4.0f);
+}
+
+static void hsv_to_rgb(float h, float s, float v, uint8_t out[3]) {
+    h = fmodf(h, 360.0f);
+    if (h < 0.0f) h += 360.0f;
+    float c = v * s;
+    float x = c * (1.0f - fabsf(fmodf(h / 60.0f, 2.0f) - 1.0f));
+    float m = v - c;
+    float r = 0, g = 0, b = 0;
+    if (h < 60.0f)       { r = c; g = x; b = 0; }
+    else if (h < 120.0f) { r = x; g = c; b = 0; }
+    else if (h < 180.0f) { r = 0; g = c; b = x; }
+    else if (h < 240.0f) { r = 0; g = x; b = c; }
+    else if (h < 300.0f) { r = x; g = 0; b = c; }
+    else                 { r = c; g = 0; b = x; }
+    int ri = (int)((r + m) * 255.0f + 0.5f);
+    int gi = (int)((g + m) * 255.0f + 0.5f);
+    int bi = (int)((b + m) * 255.0f + 0.5f);
+    out[0] = (uint8_t)(ri < 0 ? 0 : (ri > 255 ? 255 : ri));
+    out[1] = (uint8_t)(gi < 0 ? 0 : (gi > 255 ? 255 : gi));
+    out[2] = (uint8_t)(bi < 0 ? 0 : (bi > 255 ? 255 : bi));
+}
+
+static void enrich_led_color(float r, float g, float b, uint8_t out[3]) {
+    float h, s, v;
+    rgb_to_hsv(r, g, b, &h, &s, &v);
+    // Boost saturation & luminance gently so LEDs glow vividly without washing out to white
+    if (s > 0.14f) {
+        s = s * 0.45f + 0.55f;
+        if (s > 0.96f) s = 0.96f;
+    }
+    v = 0.88f + 0.12f * v;
+    if (v > 1.0f) v = 1.0f;
+    hsv_to_rgb(h, s, v, out);
+}
+
+static void extract_album_colors(const uint8_t *rgb, int sz, uint8_t c1[3], uint8_t c2[3]) {
+    enum { BINS = 24 };
+    float wsum[BINS] = {0}, rsum[BINS] = {0}, gsum[BINS] = {0}, bsum[BINS] = {0};
+    float all_r = 0, all_g = 0, all_b = 0, all_n = 0;
+
+    for (int y = 2; y < sz; y += 4) {
+        for (int x = 2; x < sz; x += 4) {
+            const uint8_t *p = rgb + (y * sz + x) * 3;
+            float r = p[0] / 255.0f, g = p[1] / 255.0f, b = p[2] / 255.0f;
+            all_r += r; all_g += g; all_b += b; all_n += 1.0f;
+
+            float h, s, v;
+            rgb_to_hsv(r, g, b, &h, &s, &v);
+            if (v < 0.12f || s < 0.16f) continue;
+
+            // Favor vivid, mid-bright album art colors over dark shadows or blown-out whites
+            float val_w = 1.0f - fabsf(v - 0.65f) * 0.65f;
+            if (val_w < 0.2f) val_w = 0.2f;
+            float w = s * s * v * val_w;
+            int bin = (int)(h / (360.0f / BINS)) % BINS;
+            if (bin < 0) bin += BINS;
+            wsum[bin] += w;
+            rsum[bin] += r * w;
+            gsum[bin] += g * w;
+            bsum[bin] += b * w;
+        }
+    }
+
+    int best1 = -1;
+    float best1_w = 0.0f;
+    for (int i = 0; i < BINS; i++) {
+        // 3-bin smooth score so colors straddling a bucket boundary win cleanly
+        float sw = wsum[i] + 0.35f * wsum[(i + BINS - 1) % BINS] + 0.35f * wsum[(i + 1) % BINS];
+        if (sw > best1_w) { best1_w = sw; best1 = i; }
+    }
+
+    if (best1 < 0 || wsum[best1] < 1.5f) {
+        // Monochrome / grayscale cover: warm or cool soft white
+        float mr = all_n > 0 ? all_r / all_n : 0.8f;
+        float mg = all_n > 0 ? all_g / all_n : 0.8f;
+        float mb = all_n > 0 ? all_b / all_n : 0.8f;
+        if (mr > mb + 0.03f) {
+            c1[0] = 255; c1[1] = 215; c1[2] = 175;
+            c2[0] = 240; c2[1] = 190; c2[2] = 150;
+        } else {
+            c1[0] = 215; c1[1] = 228; c1[2] = 255;
+            c2[0] = 185; c2[1] = 210; c2[2] = 255;
+        }
+        return;
+    }
+
+    // Compute primary color from best1 + neighbors
+    float tw1 = 0, rr1 = 0, gg1 = 0, bb1 = 0;
+    for (int d = -1; d <= 1; d++) {
+        int b = (best1 + d + BINS) % BINS;
+        float k = (d == 0) ? 1.0f : 0.4f;
+        tw1 += wsum[b] * k;
+        rr1 += rsum[b] * k;
+        gg1 += gsum[b] * k;
+        bb1 += bsum[b] * k;
+    }
+    enrich_led_color(rr1 / tw1, gg1 / tw1, bb1 / tw1, c1);
+
+    // Secondary accent: strongest distinct hue >= 3 buckets (45 deg) away
+    int best2 = -1;
+    float best2_w = 0.0f;
+    for (int i = 0; i < BINS; i++) {
+        int dist = abs(i - best1);
+        if (dist > BINS / 2) dist = BINS - dist;
+        if (dist < 3) continue;
+        float sw = wsum[i] + 0.35f * wsum[(i + BINS - 1) % BINS] + 0.35f * wsum[(i + 1) % BINS];
+        if (sw > best2_w) { best2_w = sw; best2 = i; }
+    }
+
+    if (best2 >= 0 && best2_w >= best1_w * 0.16f && wsum[best2] >= 0.8f) {
+        float tw2 = 0, rr2 = 0, gg2 = 0, bb2 = 0;
+        for (int d = -1; d <= 1; d++) {
+            int b = (best2 + d + BINS) % BINS;
+            float k = (d == 0) ? 1.0f : 0.4f;
+            tw2 += wsum[b] * k;
+            rr2 += rsum[b] * k;
+            gg2 += gsum[b] * k;
+            bb2 += bsum[b] * k;
+        }
+        enrich_led_color(rr2 / tw2, gg2 / tw2, bb2 / tw2, c2);
+    } else {
+        // Harmonious analogous hue shift (+36 deg) when cover is single-hue
+        float h, s, v;
+        rgb_to_hsv(c1[0] / 255.0f, c1[1] / 255.0f, c1[2] / 255.0f, &h, &s, &v);
+        hsv_to_rgb(h + 36.0f, s, v * 0.92f, c2);
+    }
+}
+
+static void spawn_govee_sync(const lights_cfg_t *cfg, const uint8_t c1[3], const uint8_t c2[3]) {
+    if (!cfg->govee_enable || cfg->govee_count <= 0) return;
+    int any = 0;
+    for (int i = 0; i < cfg->govee_count; i++)
+        if (cfg->govee[i].enabled) { any = 1; break; }
+    if (!any) return;
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        govee_sync_if_on(cfg, c1, c2);
+        _exit(0);
+    }
+}
+
 // Decode any JPEG/PNG cover and re-encode as a guaranteed 240x240 Baseline JPEG for LVGL TJpgDec
 static int transcode_cover_baseline(const char *src, const char *tmp, const char *dst) {
     struct stat sb;
@@ -241,6 +408,12 @@ static int transcode_cover_baseline(const char *src, const char *tmp, const char
         }
     }
     stbi_image_free(img);
+
+    // Extract vibrant primary + accent colors while resized RGB buffer is already in RAM
+    extract_album_colors(resized, COVER_SZ, g_album_c1, g_album_c2);
+    lights_write_colors(g_album_c1, g_album_c2);
+    g_album_colors_valid = 1;
+    g_album_colors_dirty = 1;
 
     if (!stbi_write_jpg(tmp, COVER_SZ, COVER_SZ, 3, resized, 82)) {
         unlink(tmp);
@@ -415,11 +588,25 @@ int main(void) {
     signal(SIGTERM, on_sig);
     signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN); // auto-reap async Govee UDP sync children
 
     int ir_fd = open(IR_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 
     log_tail_t tail = {0};
     tail_open(&tail, 1);
+
+    // Load or initialize lights.conf
+    lights_cfg_t lcfg;
+    if (lights_load_cfg(&lcfg) != 0) {
+        lights_save_cfg(&lcfg);
+    }
+    struct stat lcfg_sb;
+    time_t lcfg_mtime = 0;
+    ino_t lcfg_ino = 0;
+    if (stat(LIGHTS_CFG_PATH, &lcfg_sb) == 0) {
+        lcfg_mtime = lcfg_sb.st_mtime;
+        lcfg_ino = lcfg_sb.st_ino;
+    }
 
     spot_state_t st, prev_st, pushed_st;
     memset(&st, 0, sizeof(st));
@@ -428,13 +615,27 @@ int main(void) {
     strcpy(st.state, "none");
     strcpy(pushed_st.state, "none");
 
-    int input_mode = query_input_mode();
+    int input_mode = 7, rgb_level = 5;
+    query_sysconfig(&input_mode, &rgb_level);
     int prev_input_mode = input_mode;
+    int prev_rgb_level = rgb_level;
     uint64_t last_input_poll = mono_ms();
     uint64_t last_state_poll = 0;
     uint64_t last_prog_push = 0;
     uint64_t last_maint_ms = 0;
+    uint64_t last_lcfg_poll = 0;
     uint32_t last_prog_sec = 0xFFFFFFFFu;
+
+    // Smooth 30 fps WS2812 knob LED crossfade state
+    uint8_t led_cur[6][3], led_start[6][3], led_target[6][3];
+    static const uint8_t stock_blue[3] = { 0, 140, 255 };
+    k15_ws2812_targets(KNOB_MODE_PRIMARY, rgb_level, stock_blue, stock_blue, led_cur);
+    memcpy(led_start, led_cur, sizeof(led_cur));
+    memcpy(led_target, led_cur, sizeof(led_cur));
+    int led_fade_step = 0;
+    const int LED_FADE_STEPS = 16;
+    uint64_t last_fade_ms = 0;
+    int knobs_showing_art = 0;
 
     // Debounce timers so rapid skips never hammer mq_ui
     uint64_t meta_due_ms = 0;
@@ -450,13 +651,14 @@ int main(void) {
     uint64_t last_ir_ms = 0;
 
     while (!g_quit) {
+        int poll_ms = (led_fade_step > 0) ? 28 : 100;
         struct pollfd pfd;
         if (ir_fd >= 0) {
             pfd.fd = ir_fd;
             pfd.events = POLLIN;
-            poll(&pfd, 1, 100);
+            poll(&pfd, 1, poll_ms);
         } else {
-            usleep(100000);
+            usleep((useconds_t)poll_ms * 1000u);
         }
 
         uint64_t now = mono_ms();
@@ -492,16 +694,35 @@ int main(void) {
             last_cover_track[0] = '\0';
         }
 
-        // 3. Poll K15 input mode every 1 s
+        // 3. Poll K15 input mode & LED brightness every 1 s
+        int want_led_refresh = 0;
+        int want_govee_refresh = 0;
         if (now - last_input_poll >= 1000) {
             last_input_poll = now;
             prev_input_mode = input_mode;
-            int m = query_input_mode();
-            if (m >= 0) input_mode = m;
+            prev_rgb_level = rgb_level;
+            query_sysconfig(&input_mode, &rgb_level);
             if (input_mode == 7 && prev_input_mode != 7 && active) {
                 meta_due_ms = now + 250;
                 cover_due_ms = now + 500;
                 last_cover_track[0] = '\0';
+                want_led_refresh = 1;
+            }
+            if (rgb_level != prev_rgb_level && knobs_showing_art) {
+                want_led_refresh = 1;
+            }
+        }
+
+        // 3b. Poll lights.conf mtime/inode every 200 ms (live updates from K15 Lights UI)
+        if (now - last_lcfg_poll >= 200) {
+            last_lcfg_poll = now;
+            struct stat sb;
+            if (stat(LIGHTS_CFG_PATH, &sb) == 0 && (sb.st_mtime != lcfg_mtime || sb.st_ino != lcfg_ino)) {
+                lcfg_mtime = sb.st_mtime;
+                lcfg_ino = sb.st_ino;
+                lights_load_cfg(&lcfg);
+                want_led_refresh = 1;
+                want_govee_refresh = 1;
             }
         }
 
@@ -513,8 +734,8 @@ int main(void) {
             active = (strcmp(st.state, "playing") == 0 || strcmp(st.state, "paused") == 0);
 
             if (strcmp(st.state, "playing") == 0 && strcmp(prev_st.state, "playing") != 0) {
-                int m = query_input_mode();
-                if (m >= 0) input_mode = m;
+                query_sysconfig(&input_mode, &rgb_level);
+                if (g_album_colors_valid) want_led_refresh = 1;
             }
 
             if (active) {
@@ -579,6 +800,14 @@ int main(void) {
                 last_cover_track[0] = '\0';
                 last_cover_mtime = 0;
                 last_ui_push_ms = mono_ms();
+                if (knobs_showing_art) {
+                    // Restore stock blue softly when Spotify stops
+                    memcpy(led_start, led_cur, sizeof(led_cur));
+                    k15_ws2812_targets(KNOB_MODE_PRIMARY, rgb_level, stock_blue, stock_blue, led_target);
+                    led_fade_step = 1;
+                    last_fade_ms = 0;
+                    knobs_showing_art = 0;
+                }
             } else if (meta_due_ms != 0 && now >= meta_due_ms && active) {
                 meta_due_ms = 0;
                 push_media_info(&st);
@@ -621,7 +850,50 @@ int main(void) {
             }
         }
 
-        // 7. Periodic 5-minute maintenance: prune cached offline art/metadata >30 min & cap log
+        // 7. Apply album-art colors to K15 knob LEDs (smooth crossfade) & Govee LAN (ON-only)
+        if (g_album_colors_dirty) {
+            g_album_colors_dirty = 0;
+            want_led_refresh = 1;
+            want_govee_refresh = 1;
+        }
+        if (want_led_refresh) {
+            if (active && lcfg.knob_enable && g_album_colors_valid && input_mode == 7) {
+                memcpy(led_start, led_cur, sizeof(led_cur));
+                k15_ws2812_targets(lcfg.knob_mode, rgb_level, g_album_c1, g_album_c2, led_target);
+                led_fade_step = 1;
+                last_fade_ms = 0;
+                knobs_showing_art = 1;
+            } else if (knobs_showing_art && (!lcfg.knob_enable || !active || input_mode != 7)) {
+                memcpy(led_start, led_cur, sizeof(led_cur));
+                k15_ws2812_targets(KNOB_MODE_PRIMARY, rgb_level, stock_blue, stock_blue, led_target);
+                led_fade_step = 1;
+                last_fade_ms = 0;
+                knobs_showing_art = 0;
+            }
+        }
+        if (want_govee_refresh && active && g_album_colors_valid && input_mode == 7) {
+            spawn_govee_sync(&lcfg, g_album_c1, g_album_c2);
+        }
+
+        // Advance smooth knob LED crossfade (~30 fps, 16 steps = ~480 ms)
+        if (led_fade_step > 0 && (now - last_fade_ms) >= 28) {
+            last_fade_ms = now;
+            float t = (float)led_fade_step / (float)LED_FADE_STEPS;
+            // Smooth ease-out curve
+            float e = 1.0f - (1.0f - t) * (1.0f - t);
+            for (int i = 0; i < 6; i++) {
+                for (int c = 0; c < 3; c++) {
+                    float v = (float)led_start[i][c] + ((float)led_target[i][c] - (float)led_start[i][c]) * e;
+                    int iv = (int)(v + 0.5f);
+                    led_cur[i][c] = (uint8_t)(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+                }
+            }
+            k15_ws2812_set6(led_cur);
+            led_fade_step++;
+            if (led_fade_step > LED_FADE_STEPS) led_fade_step = 0;
+        }
+
+        // 8. Periodic 5-minute maintenance: prune cached offline art/metadata >30 min & cap log
         if (last_maint_ms == 0 || (now - last_maint_ms) >= 300000ULL) {
             last_maint_ms = now;
             maintenance_tick();

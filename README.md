@@ -31,6 +31,10 @@ Tested on FiiO K15 firmware **v159** (Ingenic X2000, Linux `4.4.94`, glibc `2.29
   - Uses FiiO's exact built-in **`SourceHanSans-Regular.ttc`** font (via read-only `mmap`), preserves FiiO's **live native top bar** (live volume, EQ, input, LAN), and automatically follows all **7 FiiO system themes** (both dark and light).
   - Tap inside the FFT to toggle between **Stereo Split Bars** and **Dual Stereo Curves**; swipe any direction (or press Menu) to slide back to the VU meter.
   - FFT math turns off automatically when closed (zero idle CPU).
+- **Album-Art Ambient Knob LEDs & Govee LAN Room Sync (`k15_lights.h` + `Lights` UI):**
+  - Extracts vibrant **Primary + Accent** colors directly from the decoded 240×240 Spotify album cover (zero extra decode overhead) and smoothly crossfades all **6 addressable WS2812 knob LEDs** (`/dev/ws2812_pwm`) in **Combined** (6-LED gradient), **Split** (left/right dual-tone), or **Primary** mode while respecting FiiO's `RGB_LEVEL` brightness.
+  - Optionally syncs **Govee LAN-enabled room lights** directly from the K15 over local UDP (zero cloud, PC stays off) — strictly checking each light's live `devStatus` (`onOff == 1`) first so lights that are turned off are never woken up.
+  - Dedicated **`Lights`** button in the top-right corner of the FFT opens a FiiO-styled touchscreen control panel with live color previews, knob mode tiles, one-tap Govee LAN discovery, and per-light sync toggles (saved locally to `/usr/data/spotify/lights.conf`).
 
 ---
 
@@ -129,8 +133,9 @@ export K15_HOST=192.168.1.50
 | **Stock Streaming Screen** | Tap Prev / Play-Pause / Next, or drag progress bar | Controls Spotify directly |
 | **FiiO IR Remote** | Play/Pause, Next, Previous | Controls Spotify directly (even from other screens) |
 | **Stock VU Meter Screen** | **Tap** anywhere below the top bar | Slides open the 50 fps Stereo L/R Hz/dB FFT |
-| **FFT Screen** | **Tap** anywhere | Toggles Stereo Split Bars ↔ Stereo Dual Curves |
-| **FFT Screen** | **Swipe** (any direction) or press **Menu** | Slides back to the stock VU meter |
+| **FFT Screen** | **Tap** anywhere (outside `Lights`) | Toggles Stereo Split Bars ↔ Stereo Dual Curves |
+| **FFT Screen** | Tap **`Lights`** (top-right pill) | Opens the Knob LED & Govee LAN Lights control panel |
+| **FFT / Lights Screen** | **Swipe** (any direction) or press **Menu** | Slides back to the stock VU meter |
 
 ### Managing / Uninstalling
 

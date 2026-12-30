@@ -134,3 +134,19 @@ To keep the setup safe for continuous 24/7 operation without reboots:
 1. **`run.sh` symlinks `/usr/data/spotify/cache/offline` → `/tmp/k15-spotify-offline`** (RAM tmpfs), leaving only `credentials.json` and `volume` (~334 bytes) on `/usr/data`.
 2. **`k15-spotbridge` runs a 5-minute maintenance tick** that unlinks any cached files older than **30 minutes** (`mtime < now - 1800`) inside `/tmp/k15-spotify-offline` (`art/`, `collections/`, and root), enforces a **1 MB total size cap** (evicting oldest files first by `mtime`), and truncates `/tmp/k15-spotify.log` if it ever exceeds `256 KB`.
 3. **`librespot` runs with `-q` (`--quiet`)**, logging warnings and errors only.
+
+---
+
+## 6. Front Knob WS2812 RGB LEDs & Govee LAN Sync (`k15_lights.h`)
+
+### K15 Front Knob WS2812 Hardware Interface
+The FiiO K15's two front rotary knobs are illuminated by **6 individually addressable WS2812 RGB LEDs** (`index 0..5`: 3 per knob) exposed via `/dev/ws2812_pwm` (misc char device `10:59`) and latched via the Ingenic PWM sysfs controller:
+
+1. Open `/dev/ws2812_pwm` (`O_RDWR`) and submit `ioctl(fd, 0x8004ef03, &cmd)` for each LED `index = 0..5` using `{ uint32_t index; uint32_t count; uint8_t r, g, b, pad; }` (`count = 1`).
+2. Latch the framebuffer out to the LED chain by writing `"1 2 2"` (20-byte zero-padded buffer) to `/sys/devices/platform/ahb2/134c0000.pwm/config`, writing `"1"` to `/sys/devices/platform/ahb2/134c0000.pwm/enable`, sleeping `5 ms`, and writing `"0"` back to `enable`.
+
+`k15-spotbridge` runs a 24-bin HSV-weighted perceptual color extractor directly on the already-decoded `240×240` cover buffer to extract vibrant **Primary** (`c1`) and **Accent** (`c2`) colors, scales them by FiiO's `SYSCONFIG.RGB_LEVEL` (`0..5`), and crossfades all 6 LEDs at ~30 fps (~480 ms ease-out) in **Combined** (6-LED gradient), **Split** (3+3), or **Primary** (solid) mode. Stopping Spotify fades the knobs softly back to stock blue.
+
+### Govee LAN Control (ON-Only Guard)
+- **Discovery (`Lights` UI → `Scan`):** Sends Govee's LAN multicast `scan` JSON packet to `239.255.255.250:4001`, listens on UDP `4002`, and saves discovered devices into `/usr/data/spotify/lights.conf` (`govee=<ip>|<sku>|<enabled>`).
+- **Safe ON-only sync:** On track/config changes, `k15-spotbridge` forks a short-lived child process (zero main-loop blocking) that queries `devStatus` on UDP `4003` for each enabled light and **only** sends `colorwc` (`colorTemInKelvin: 0`) if that light's live reply reports `"onOff": 1`.
