@@ -44,6 +44,7 @@
 #define OFFLINE_CACHE_DIR "/tmp/k15-spotify-offline"
 #define SPOT_LOG_PATH     "/tmp/k15-spotify.log"
 #define CACHE_MAX_AGE_SEC 1800
+#define CACHE_MAX_BYTES   (1024 * 1024)
 #define SPOT_LOG_MAX_SZ   (256 * 1024)
 
 #define IR_CODE_PLAY 0x00bebb08u
@@ -321,11 +322,27 @@ static void handle_ui_log_line(const char *line, const spot_state_t *st,
     }
 }
 
-static void prune_dir_older_than(const char *dir, time_t cutoff) {
+typedef struct {
+    char path[256];
+    time_t mtime;
+    off_t size;
+} cache_entry_t;
+
+static int cmp_cache_mtime(const void *a, const void *b) {
+    const cache_entry_t *ea = (const cache_entry_t *)a;
+    const cache_entry_t *eb = (const cache_entry_t *)b;
+    if (ea->mtime < eb->mtime) return -1;
+    if (ea->mtime > eb->mtime) return 1;
+    return 0;
+}
+
+static void scan_cache_dir(const char *dir, time_t cutoff,
+                           cache_entry_t *entries, int *count, int max_entries,
+                           uint64_t *total_bytes) {
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *de;
-    char path[512];
+    char path[256];
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.' &&
             (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
@@ -333,8 +350,19 @@ static void prune_dir_older_than(const char *dir, time_t cutoff) {
         int n = snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
         if (n <= 0 || (size_t)n >= sizeof(path)) continue;
         struct stat sb;
-        if (lstat(path, &sb) != 0) continue;
-        if (S_ISREG(sb.st_mode) && sb.st_mtime < cutoff) {
+        if (lstat(path, &sb) != 0 || !S_ISREG(sb.st_mode)) continue;
+        if (cutoff > 0 && sb.st_mtime < cutoff) {
+            unlink(path);
+            continue;
+        }
+        *total_bytes += (uint64_t)(sb.st_size > 0 ? sb.st_size : 0);
+        if (*count < max_entries) {
+            memcpy(entries[*count].path, path, (size_t)n + 1);
+            entries[*count].mtime = sb.st_mtime;
+            entries[*count].size = sb.st_size;
+            (*count)++;
+        } else {
+            // Overflow safeguard: drop excess files immediately
             unlink(path);
         }
     }
@@ -342,13 +370,25 @@ static void prune_dir_older_than(const char *dir, time_t cutoff) {
 }
 
 static void maintenance_tick(void) {
+    static cache_entry_t entries[512];
+    int count = 0;
+    uint64_t total_bytes = 0;
     time_t now_wall = time(NULL);
-    if (now_wall > CACHE_MAX_AGE_SEC) {
-        time_t cutoff = now_wall - CACHE_MAX_AGE_SEC;
-        prune_dir_older_than(OFFLINE_CACHE_DIR "/art", cutoff);
-        prune_dir_older_than(OFFLINE_CACHE_DIR "/collections", cutoff);
-        prune_dir_older_than(OFFLINE_CACHE_DIR, cutoff);
+    time_t cutoff = (now_wall > CACHE_MAX_AGE_SEC) ? (now_wall - CACHE_MAX_AGE_SEC) : 0;
+
+    scan_cache_dir(OFFLINE_CACHE_DIR "/art", cutoff, entries, &count, 512, &total_bytes);
+    scan_cache_dir(OFFLINE_CACHE_DIR "/collections", cutoff, entries, &count, 512, &total_bytes);
+    scan_cache_dir(OFFLINE_CACHE_DIR, cutoff, entries, &count, 512, &total_bytes);
+
+    if (total_bytes > CACHE_MAX_BYTES && count > 0) {
+        qsort(entries, (size_t)count, sizeof(entries[0]), cmp_cache_mtime);
+        for (int i = 0; i < count && total_bytes > CACHE_MAX_BYTES; i++) {
+            unlink(entries[i].path);
+            uint64_t sz = (uint64_t)(entries[i].size > 0 ? entries[i].size : 0);
+            total_bytes = (total_bytes > sz) ? (total_bytes - sz) : 0;
+        }
     }
+
     struct stat lsb;
     if (stat(SPOT_LOG_PATH, &lsb) == 0 && lsb.st_size > SPOT_LOG_MAX_SZ) {
         if (truncate(SPOT_LOG_PATH, 0) != 0) { /* ignore */ }
@@ -373,7 +413,7 @@ static void tail_poll(log_tail_t *t, const spot_state_t *st, int input_mode, int
 int main(void) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
-    signal(SIGHUP, on_sig);
+    signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
 
     int ir_fd = open(IR_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);

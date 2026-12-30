@@ -132,5 +132,5 @@ Even with `-G` (`--disable-audio-cache`), `q2-librespot` caches per-track metada
 
 To keep the setup safe for continuous 24/7 operation without reboots:
 1. **`run.sh` symlinks `/usr/data/spotify/cache/offline` → `/tmp/k15-spotify-offline`** (RAM tmpfs), leaving only `credentials.json` and `volume` (~334 bytes) on `/usr/data`.
-2. **`k15-spotbridge` runs a 5-minute maintenance tick** that unlinks any cached files older than **30 minutes** (`mtime < now - 1800`) inside `/tmp/k15-spotify-offline` (`art/`, `collections/`, and root) and truncates `/tmp/k15-spotify.log` if it ever exceeds `256 KB`.
+2. **`k15-spotbridge` runs a 5-minute maintenance tick** that unlinks any cached files older than **30 minutes** (`mtime < now - 1800`) inside `/tmp/k15-spotify-offline` (`art/`, `collections/`, and root), enforces a **1 MB total size cap** (evicting oldest files first by `mtime`), and truncates `/tmp/k15-spotify.log` if it ever exceeds `256 KB`.
 3. **`librespot` runs with `-q` (`--quiet`)**, logging warnings and errors only.

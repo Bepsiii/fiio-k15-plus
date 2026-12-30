@@ -21,31 +21,32 @@ if [ ! -L "$SPOTDIR/cache/offline" ]; then
     ln -s /tmp/k15-spotify-offline "$SPOTDIR/cache/offline"
 fi
 
-# Start librespot watchdog loop (quiet logs, capped on start)
-(
+# Start librespot watchdog loop in a detached session (survives adb shell exit)
+setsid /bin/sh -c '
+    trap "" HUP
     wait=3
     while :; do
         start=$(date +%s)
         [ "$(date +%Y)" -lt 2025 ] && /etc/init.d/S49ntp restart >/dev/null 2>&1
         rm -rf /tmp/k15-spotify-tmp
         mkdir -p /tmp/k15-spotify-tmp /tmp/k15-spotify-offline
-        [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 65536 ] && tail -n 100 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
-        "$SPOTDIR/librespot" \
+        [ -f "'"$LOG"'" ] && [ "$(wc -c < "'"$LOG"'")" -gt 65536 ] && tail -n 100 "'"$LOG"'" > "'"$LOG"'.tmp" && mv -f "'"$LOG"'.tmp" "'"$LOG"'"
+        "'"$SPOTDIR"'/librespot" \
             -q \
             -n "FiiO K15" \
             -b 320 \
             -f S24_3 \
             -G \
-            -C "$SPOTDIR/cache" \
+            -C "'"$SPOTDIR"'/cache" \
             -t /tmp/k15-spotify-tmp \
             -B subprocess \
-            --device "/bin/sh $SPOTDIR/aplay-k15.sh" \
+            --device "/bin/sh '"$SPOTDIR"'/aplay-k15.sh" \
             --volume-ctrl log \
             --initial-volume 100 \
-            --control-socket "$SOCK" \
-            --status-file "$STATE" >> "$LOG" 2>&1
+            --control-socket "'"$SOCK"'" \
+            --status-file "'"$STATE"'" >> "'"$LOG"'" 2>&1
         rc=$?
-        echo "$(date '+%F %T') librespot exited rc=$rc" >> "$LOG"
+        echo "$(date "+%F %T") librespot exited rc=$rc" >> "'"$LOG"'"
         if [ $(($(date +%s) - start)) -gt 60 ]; then
             wait=3
         elif [ $wait -lt 30 ]; then
@@ -53,27 +54,32 @@ fi
         fi
         sleep $wait
     done
-) </dev/null >/dev/null 2>&1 &
+' </dev/null >/dev/null 2>&1 &
 echo $! > "$PIDFILE"
 
 # Start native Stock UI bridge + IR remote daemon
 if [ -x "$SPOTDIR/k15-spotbridge" ]; then
-    (
+    setsid /bin/sh -c '
+        trap "" HUP
         while :; do
-            "$SPOTDIR/k15-spotbridge" >> "$BRLOG" 2>&1
+            "'"$SPOTDIR"'/k15-spotbridge" >> "'"$BRLOG"'" 2>&1
             sleep 2
         done
-    ) </dev/null >/dev/null 2>&1 &
+    ' </dev/null >/dev/null 2>&1 &
     echo $! > "$BRPID"
 fi
 
 # Start tap-to-open Hz/dB FFT Spectrum Visualizer
 if [ -x "$SPOTDIR/k15-spec" ]; then
-    (
+    setsid /bin/sh -c '
+        trap "" HUP
         while :; do
-            "$SPOTDIR/k15-spec" >> "$SPECLOG" 2>&1
+            "'"$SPOTDIR"'/k15-spec" >> "'"$SPECLOG"'" 2>&1
             sleep 2
         done
-    ) </dev/null >/dev/null 2>&1 &
+    ' </dev/null >/dev/null 2>&1 &
     echo $! > "$SPECPID"
 fi
+
+# Give detached setsid children a moment to enter their new sessions before caller exits
+sleep 1

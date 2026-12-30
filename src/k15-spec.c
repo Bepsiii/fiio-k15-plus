@@ -609,7 +609,7 @@ static void sample_bands(const float *src, float *dst) {
 int main(void) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
-    signal(SIGHUP, on_sig);
+    signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
 
     set_spec_flag(0);
