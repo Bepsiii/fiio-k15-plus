@@ -35,9 +35,10 @@ Tested on FiiO K15 firmware **v159** (Ingenic X2000, Linux `4.4.94`, glibc `2.29
   - Extracts vibrant **Primary + Accent** colors directly from the decoded 240×240 Spotify album cover (zero extra decode overhead) and smoothly crossfades all **6 addressable WS2812 knob LEDs** (`/dev/ws2812_pwm`) in **Combined** (6-LED gradient), **Split** (left/right dual-tone), or **Primary** mode while respecting FiiO's `RGB_LEVEL` brightness.
   - Optionally syncs **Govee LAN-enabled room lights** directly from the K15 over local UDP (zero cloud, PC stays off) — strictly checking each light's live `devStatus` (`onOff == 1`) first so lights that are turned off are never woken up.
   - Dedicated **`Lights`** button in the top-right corner of the FFT opens a FiiO-styled touchscreen control panel with live color previews, knob mode tiles, one-tap Govee LAN discovery, and per-light sync toggles (saved locally to `/usr/data/spotify/lights.conf`).
-- **Windows PC USB DAC Companion (`pc/k15-pc-sync.ps1`):**
-  - Optional silent Windows background helper (zero extra installs—uses built-in Windows SMTC) that streams the active track's title, artist, album, progress, and square-cropped 240×240 album art over LAN (`TCP 15442`) from **any** Windows media app (Spotify Desktop, YouTube/Chrome, TIDAL, Apple Music, VLC, Foobar2000, etc.) whenever the K15 is on **USB DAC** mode.
-  - Drives the exact same **WS2812 knob LEDs** and **ON-only Govee LAN room lights** in USB mode, adds a tap-to-open FiiO-styled **USB Now Playing** screen (with album cover, progress bar, Prev/Play-Pause/Next, and `Lights` button), and routes **FiiO IR remote** buttons straight back to Windows playback control.
+- **Windows PC USB DAC Companion (`pc/k15-pc-sync/` in Rust + PowerShell fallback):**
+  - Native **Rust** silent Windows background app (`k15-pc-sync.exe`, ~1 MB binary, **~2.8 MB private RAM**, event-driven WinRT SMTC callbacks, `#![windows_subsystem = "windows"]` with zero console window — plus a zero-compiler PowerShell fallback in `pc/k15-pc-sync.ps1`).
+  - Streams the active track's title, artist, album, progress, and square-cropped 240×240 album art over LAN (`TCP 15442`) from **any** Windows media app (Spotify Desktop, YouTube/Chrome, TIDAL, Apple Music, VLC, Foobar2000, etc.) whenever the K15 is on **USB DAC** mode.
+  - Drives the exact same **WS2812 knob LEDs** and **ON-only Govee LAN room lights** in USB mode, adds a pixel-faithful stock-FiiO **USB Now Playing** screen (edge-to-edge 240×240 cover, live FiiO top bar, FiiO vector transport icons, translucent **live Volume HUD**, and `Lights` / `FFT` icons), routes **FiiO IR remote** buttons straight back to Windows playback control, and streams on-demand **50 fps Stereo FFT** over UDP (`15443`) via Windows WASAPI Loopback (0% CPU when closed).
 
 ---
 
@@ -144,10 +145,10 @@ export K15_HOST=192.168.1.50
 
 ### Optional: Windows PC USB DAC Companion (Auto-Start Silently on Login)
 
-To sync your PC's currently playing track, album art, knob LEDs, Govee lights, and FiiO IR remote while in **USB DAC** mode:
+To sync your PC's currently playing track, album art, knob LEDs, Govee lights, 50 fps USB FFT, and FiiO IR remote while in **USB DAC** mode (automatically compiles & installs the native **Rust** `k15-pc-sync.exe` if Cargo is installed, or falls back to PowerShell):
 
 ```powershell
-# Install & launch silent Windows Scheduled Task (zero console window):
+# Build (if Rust/Cargo is present), install & launch silent Windows Scheduled Task:
 powershell -ExecutionPolicy Bypass -File .\pc\install-autostart.ps1 -K15Host 192.168.1.50
 
 # Remove autostart and stop helper:

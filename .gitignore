@@ -4,6 +4,7 @@ dist/
 dl/
 out/
 third_party/
+pc/k15-pc-sync/target/
 tools/zig*/
 .venv/
 __pycache__/

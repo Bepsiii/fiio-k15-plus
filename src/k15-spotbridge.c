@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -50,6 +51,10 @@
 #define PC_COVER_TMP      "/tmp/k15-pc.jpg.tmp"
 #define PC_CTL_SOCK       "/tmp/k15-pc-ctl.sock"
 #define PC_TCP_PORT       15442
+#define PC_FFT_UDP_PORT   15443
+#define FFT_SHM_PATH      "/dev/shm/k15-fft.bin"
+#define SPEC_ON_FLAG      "/tmp/k15-spec.on"
+#define FFT_MAGIC         0x4B313553u
 #define PC_MAX_COVER      (256 * 1024)
 #define CACHE_MAX_AGE_SEC 1800
 #define CACHE_MAX_BYTES   (1024 * 1024)
@@ -101,7 +106,20 @@ static void send_spot_cmd(const char *cmd) {
     close(fd);
 }
 
-static int query_sysconfig(int *input_mode, int *rgb_level) {
+static int query_sysconfig(int *input_mode, int *rgb_level, int force) {
+    static time_t last_mtime = 0;
+    static off_t last_size = -1;
+    static ino_t last_ino = 0;
+    static int cached_mode = 7, cached_lv = 5, has_cache = 0;
+
+    struct stat sb;
+    if (!force && has_cache && stat("/usr/data/fiio/db/sysconfig.db", &sb) == 0 &&
+        sb.st_mtime == last_mtime && sb.st_size == last_size && sb.st_ino == last_ino) {
+        if (input_mode) *input_mode = cached_mode;
+        if (rgb_level)  *rgb_level  = cached_lv;
+        return 0;
+    }
+
     FILE *p = popen("sqlite3 'file:/usr/data/fiio/db/sysconfig.db?immutable=1' 'select INPUT_MODE, RGB_LEVEL from SYSCONFIG;' 2>/dev/null", "r");
     if (!p) return -1;
     char buf[64] = "";
@@ -109,8 +127,16 @@ static int query_sysconfig(int *input_mode, int *rgb_level) {
     if (fgets(buf, sizeof(buf), p)) {
         int m = -1, lv = 5;
         if (sscanf(buf, "%d|%d", &m, &lv) >= 1) {
-            if (input_mode && m >= 0) *input_mode = m;
-            if (rgb_level && lv >= 0 && lv <= 5) *rgb_level = lv;
+            if (m >= 0) cached_mode = m;
+            if (lv >= 0 && lv <= 5) cached_lv = lv;
+            has_cache = 1;
+            if (stat("/usr/data/fiio/db/sysconfig.db", &sb) == 0) {
+                last_mtime = sb.st_mtime;
+                last_size  = sb.st_size;
+                last_ino   = sb.st_ino;
+            }
+            if (input_mode) *input_mode = cached_mode;
+            if (rgb_level)  *rgb_level  = cached_lv;
             rc = 0;
         }
     }
@@ -626,12 +652,79 @@ static void pc_clear_state(void) {
     pc_write_state_file();
 }
 
+static void pc_send_raw(const char *line) {
+    if (g_pc_fd < 0 || !line || !*line) return;
+    if (send(g_pc_fd, line, strlen(line), MSG_NOSIGNAL) < 0) { /* ignore */ }
+}
+
 static void pc_send_cmd(const char *cmd) {
     if (g_pc_fd < 0 || !cmd || !*cmd) return;
     char out[32];
     int n = snprintf(out, sizeof(out), "CMD %s\n", cmd);
     if (n > 0) {
         if (send(g_pc_fd, out, (size_t)n, MSG_NOSIGNAL) < 0) { /* ignore */ }
+    }
+}
+
+typedef struct {
+    uint32_t magic;
+    uint32_t seq;
+    uint64_t ts_ms;
+    float left_db;
+    float right_db;
+    float bands_l[64];
+    float bands_r[64];
+} k15_fft_shm_t;
+
+static k15_fft_shm_t *g_fft_shm = NULL;
+
+static void pc_fft_shm_ensure(void) {
+    if (g_fft_shm) return;
+    int fd = open(FFT_SHM_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0) return;
+    if (ftruncate(fd, (off_t)sizeof(k15_fft_shm_t)) != 0) { close(fd); return; }
+    void *m = mmap(NULL, sizeof(k15_fft_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return;
+    g_fft_shm = (k15_fft_shm_t *)m;
+    if (g_fft_shm->magic != FFT_MAGIC) {
+        memset(g_fft_shm, 0, sizeof(k15_fft_shm_t));
+        g_fft_shm->magic = FFT_MAGIC;
+    }
+}
+
+static int pc_open_fft_udp(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = htons(PC_FFT_UDP_PORT);
+    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void pc_drain_fft_udp(int ufd, int input_mode, uint64_t now) {
+    uint8_t pkt[520];
+    ssize_t n;
+    while ((n = recv(ufd, pkt, sizeof(pkt), 0)) > 0) {
+        if (input_mode != 1 || n < (ssize_t)(4 + 64 * 4 + 64 * 4)) continue;
+        uint32_t magic = 0;
+        memcpy(&magic, pkt, 4);
+        if (magic != FFT_MAGIC) continue;
+        pc_fft_shm_ensure();
+        if (!g_fft_shm) continue;
+        memcpy(g_fft_shm->bands_l, pkt + 4, 64 * sizeof(float));
+        memcpy(g_fft_shm->bands_r, pkt + 4 + 64 * sizeof(float), 64 * sizeof(float));
+        g_fft_shm->magic = FFT_MAGIC;
+        g_fft_shm->ts_ms = now;
+        g_fft_shm->seq++;
     }
 }
 
@@ -782,7 +875,9 @@ int main(void) {
     int ir_fd = open(IR_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     int pc_srv_fd = pc_open_tcp_listener();
     int pc_ctl_fd = pc_open_ctl_sock();
+    int pc_fft_fd = pc_open_fft_udp();
     pc_clear_state();
+    int pc_fft_sent = 0;
 
     log_tail_t tail = {0};
     tail_open(&tail, 1);
@@ -808,7 +903,7 @@ int main(void) {
     strcpy(pushed_st.state, "none");
 
     int input_mode = 7, rgb_level = 5;
-    query_sysconfig(&input_mode, &rgb_level);
+    query_sysconfig(&input_mode, &rgb_level, 1);
     int prev_input_mode = input_mode;
     int prev_rgb_level = rgb_level;
     uint64_t last_input_poll = mono_ms();
@@ -844,19 +939,20 @@ int main(void) {
     uint64_t last_ir_ms = 0;
 
     while (!g_quit) {
-        int poll_ms = (led_fade_step > 0) ? 28 : 100;
-        struct pollfd pfds[4];
-        int nfds = 0, ir_i = -1, srv_i = -1, pc_i = -1, ctl_i = -1;
+        int poll_ms = (led_fade_step > 0) ? 28 : (pc_fft_sent ? 20 : 100);
+        struct pollfd pfds[5];
+        int nfds = 0, ir_i = -1, srv_i = -1, pc_i = -1, ctl_i = -1, fft_i = -1;
         if (ir_fd >= 0)     { ir_i  = nfds; pfds[nfds].fd = ir_fd;     pfds[nfds].events = POLLIN; nfds++; }
         if (pc_srv_fd >= 0) { srv_i = nfds; pfds[nfds].fd = pc_srv_fd; pfds[nfds].events = POLLIN; nfds++; }
         if (g_pc_fd >= 0)   { pc_i  = nfds; pfds[nfds].fd = g_pc_fd;   pfds[nfds].events = POLLIN; nfds++; }
         if (pc_ctl_fd >= 0) { ctl_i = nfds; pfds[nfds].fd = pc_ctl_fd; pfds[nfds].events = POLLIN; nfds++; }
+        if (pc_fft_fd >= 0) { fft_i = nfds; pfds[nfds].fd = pc_fft_fd; pfds[nfds].events = POLLIN; nfds++; }
         if (nfds > 0) poll(pfds, (nfds_t)nfds, poll_ms);
         else          usleep((useconds_t)poll_ms * 1000u);
 
         uint64_t now = mono_ms();
 
-        // 0. PC LAN sync accept, receive, and touchscreen control relay
+        // 0. PC LAN sync accept, receive, UDP FFT, and touchscreen control relay
         if (srv_i >= 0 && (pfds[srv_i].revents & POLLIN)) {
             int cfd = accept(pc_srv_fd, NULL, NULL);
             if (cfd >= 0) {
@@ -866,14 +962,27 @@ int main(void) {
                 g_pc_fd = cfd;
                 g_pc_line_len = 0; g_pc_bin_expect = g_pc_bin_got = 0;
                 g_pc_last_rx_ms = now;
+                pc_fft_sent = -1; // force re-sync FFT state on reconnect
             }
         }
         if (pc_i >= 0 && (pfds[pc_i].revents & (POLLIN | POLLERR | POLLHUP))) {
             pc_drain_socket(now);
         }
+        if (fft_i >= 0 && (pfds[fft_i].revents & POLLIN)) {
+            pc_drain_fft_udp(pc_fft_fd, input_mode, now);
+        }
         if (g_pc_fd >= 0 && (now - g_pc_last_rx_ms) > 25000ULL) {
             close(g_pc_fd); g_pc_fd = -1;
             pc_clear_state();
+        }
+        if (g_pc_fd >= 0) {
+            int want_fft = (input_mode == 1 && access(SPEC_ON_FLAG, F_OK) == 0) ? 1 : 0;
+            if (want_fft != pc_fft_sent) {
+                pc_fft_sent = want_fft;
+                pc_send_raw(want_fft ? "FFT 1\n" : "FFT 0\n");
+            }
+        } else {
+            pc_fft_sent = 0;
         }
         if (ctl_i >= 0 && (pfds[ctl_i].revents & POLLIN)) {
             char cbuf[32];
@@ -933,7 +1042,7 @@ int main(void) {
             last_input_poll = now;
             prev_input_mode = input_mode;
             prev_rgb_level = rgb_level;
-            query_sysconfig(&input_mode, &rgb_level);
+            query_sysconfig(&input_mode, &rgb_level, 0);
             if (input_mode == 7 && prev_input_mode != 7 && active) {
                 meta_due_ms = now + 250;
                 cover_due_ms = now + 500;
@@ -970,7 +1079,7 @@ int main(void) {
             active = (strcmp(st.state, "playing") == 0 || strcmp(st.state, "paused") == 0);
 
             if (strcmp(st.state, "playing") == 0 && strcmp(prev_st.state, "playing") != 0) {
-                query_sysconfig(&input_mode, &rgb_level);
+                query_sysconfig(&input_mode, &rgb_level, 1);
                 if (g_spot_colors_valid) want_led_refresh = 1;
             }
 
@@ -1155,6 +1264,8 @@ int main(void) {
     if (g_pc_fd >= 0) close(g_pc_fd);
     if (pc_srv_fd >= 0) close(pc_srv_fd);
     if (pc_ctl_fd >= 0) close(pc_ctl_fd);
+    if (pc_fft_fd >= 0) close(pc_fft_fd);
+    if (g_fft_shm) munmap(g_fft_shm, sizeof(k15_fft_shm_t));
     unlink(PC_CTL_SOCK);
     return 0;
 }
