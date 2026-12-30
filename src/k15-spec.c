@@ -1451,6 +1451,18 @@ static void tail_poll_player_vol(log_tail_t *t, uint64_t now) {
                     g_vol_dirty = 1;
                 }
             }
+            continue;
+        }
+        const char *im = strstr(line, "input_mode_switch: ");
+        if (im) {
+            const char *mname = im + 19;
+            if (strncmp(mname, "INPUT_MODE_USB", 14) == 0) cur_input_mode = 1;
+            else if (strncmp(mname, "INPUT_MODE_MEDIA", 16) == 0) cur_input_mode = 7;
+            else if (strncmp(mname, "INPUT_MODE_LOCAL_PLAY", 21) == 0) cur_input_mode = 8;
+            else {
+                int m = query_fiio_input_mode(1);
+                if (m >= 0) cur_input_mode = m;
+            }
         }
     }
 }
@@ -1577,12 +1589,22 @@ int main(void) {
         poll(pfds, (nfds_t)n, spec_visible ? 16 : 60);
         uint64_t now = mono_ms();
 
+        int prev_mode = cur_input_mode;
         tail_poll_vu(&tail, &vu_on, &vu_since_ms);
         tail_poll_player_vol(&ptail, now);
         if (now - last_mode_poll >= 2000) {
             last_mode_poll = now;
             int m = query_fiio_input_mode(0);
             if (m >= 0) cur_input_mode = m;
+        }
+        // Automatically close custom overlay if K15 switched inputs (e.g. USB DAC -> Spotify Connect)
+        if (cur_input_mode != prev_mode && spec_visible) {
+            if (usb_mode && cur_input_mode != 1) {
+                close_spec(0);
+            } else if (!usb_mode && !lights_mode) {
+                // Switched input while FFT was open: close cleanly so stock UI shows the new input
+                close_spec(0);
+            }
         }
 
         if (key_i >= 0 && (pfds[key_i].revents & POLLIN)) {
