@@ -1,4 +1,4 @@
-# Technical Architecture & Reverse-Engineering Notes
+# K15+ — Technical Architecture & Reverse-Engineering Notes
 
 This document records the hardware, ABI, IPC protocol, and DSP details behind running native Spotify Connect, stock UI integration, live analog VU meters, and the 50 fps stereo FFT visualizer on the **FiiO K15** (tested on firmware **v159**).
 

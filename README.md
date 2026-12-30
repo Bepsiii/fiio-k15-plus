@@ -1,15 +1,20 @@
-# FiiO K15 — Native Spotify Connect + Stock UI + Stereo FFT (Experimental PoC)
+# K15+ — Zero-Flash Companion Suite for the FiiO K15
 
 > [!WARNING]
 > **EXPERIMENTAL PROOF OF CONCEPT — USE ENTIRELY AT YOUR OWN RISK.**
 >
-> This repository is an unofficial, independent hobby experiment and proof of concept. It is **not affiliated with, endorsed by, or supported by FiiO Electronics Technology Co., Ltd. or Spotify AB**.
+> **K15+** is an unofficial, independent hobby experiment and proof of concept. It is **not affiliated with, endorsed by, or supported by FiiO Electronics Technology Co., Ltd., Spotify AB, or Govee**.
 >
-> **NO WARRANTY / NO LIABILITY:** The software, documentation, and scripts are provided **"AS IS"** without warranty of any kind. The authors and contributors are **not responsible or liable** for any bricked devices, damaged hardware, blown headphones/IEMs/speakers (always test with volume low!), firmware instability, data loss, voided warranties, network exposure, or Spotify account issues. Read [SECURITY.md](SECURITY.md) before proceeding.
+> **NO WARRANTY / NO LIABILITY:** The software, documentation, and scripts are provided **"AS IS"** without warranty of any kind. The authors and contributors are **not responsible or liable** for any bricked devices, damaged hardware, blown headphones/IEMs/speakers (always test with volume low!), firmware instability, data loss, voided warranties, network exposure, or third-party account issues. Read [SECURITY.md](SECURITY.md) before proceeding.
 
 ---
 
-Native **Spotify Connect** on the **FiiO K15** desktop DAC/headphone amplifier—running standalone on the K15's built-in Linux SoC with **zero firmware flashing**, **native stock FiiO UI integration**, **FiiO IR remote control**, **live analog VU meters**, and a **50 fps stereo L/R Hz/dB FFT spectrum analyzer** styled to match all 7 FiiO system themes.
+**K15+** turns the **FiiO K15** desktop DAC/headphone amplifier into a standalone wireless & ambient centerpiece with **zero firmware flashing**:
+
+- **Native Spotify Connect** running directly on the K15's Linux SoC (PC stays off!) with **stock FiiO UI**, album art, touchscreen & **FiiO IR remote** control, and **live dual analog VU meters**
+- **50 fps Stereo L/R Hz/dB FFT Spectrum Analyzer** styled with FiiO's built-in font, live top bar, translucent **Volume HUD**, and all **7 system themes**
+- **Album-Art Ambient Lighting** for the K15's **6 front knob WS2812 RGB LEDs** (`Combined` / `Split` / `Primary`) plus **ON-only Govee LAN room lights** with an on-screen FiiO-styled **`Lights`** picker
+- **Native Rust Windows USB DAC Companion** (~1 MB `.exe`, ~2.8 MB RAM, event-driven SMTC) bringing pixel-faithful FiiO **USB Now Playing**, **50 fps WASAPI Loopback FFT**, **knob/Govee Ambilight**, and **FiiO IR remote control** to any PC app (Spotify, YouTube, TIDAL, VLC, etc.)
 
 Tested on FiiO K15 firmware **v159** (Ingenic X2000, Linux `4.4.94`, glibc `2.29`).
 
@@ -45,29 +50,29 @@ Tested on FiiO K15 firmware **v159** (Ingenic X2000, Linux `4.4.94`, glibc `2.29
 ## Architecture
 
 ```text
-Phone / Laptop (Spotify App)
-         │  Spotify Connect (mDNS / LAN)
-         ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│ FiiO K15 (Ingenic X2000 MIPS32r2 FP64 NaN-2008, Linux 4.4.94)           │
-│                                                                         │
-│  librespot (q2-librespot, Linux 4.4 clock_gettime patched)              │
-│   ├── stdout (S24_3LE 44.1kHz) ──▶ k15-vumeter ──▶ aplay (-D hw:0,4)    │
-│   │                                  │    │            └──▶ Dual AK4497S│
-│   │                                  │    └──▶ /dev/shm/k15-fft.bin     │
-│   │                                  │            (50fps L/R 1024-FFT)  │
-│   │                                  └──▶ /ui mq (a644 VU needles)      │
-│   │                                                                     │
-│   ├── /tmp/k15-spotify.state (+.jpg) ──▶ k15-spotbridge                 │
-│   │                                        ├──▶ /ui mq (a202/a103/aa05) │
-│   │                                        │      └──▶ stock mq_ui      │
-│   │  ◀── /tmp/k15-spotify.sock (p/n/b/S) ──┤                            │
-│   │                                        ├──◀ fiio_ui.log (touch UI)  │
-│   │                                        └──◀ /dev/input/event0 (IR)  │
-│   │                                                                     │
-│   └── /dev/shm/k15-fft.bin + /dev/fb0 (pages 1–2) ◀── k15-spec          │
-│         (tap stock VU meter to open; swipe to return to page 0)         │
-└─────────────────────────────────────────────────────────────────────────┘
+Phone / Laptop (Spotify App)          Windows PC (USB DAC Mode, optional)
+    │ Spotify Connect (mDNS/LAN)          │ k15-pc-sync.exe (Rust, ~2.8 MB RAM)
+    │                                     │ TCP :15442 (SMTC art/meta + IR cmds)
+    ▼                                     │ UDP :15443 (on-demand 50fps WASAPI FFT)
+┌─────────────────────────────────────────┼───────────────────────────────────┐
+│ K15+ on FiiO K15 (Ingenic X2000 MIPS32r2 FP64 NaN-2008, Linux 4.4.94)       │
+│                                         ▼                                   │
+│  librespot (Linux 4.4 patched) ──▶ k15-vumeter ──▶ aplay (hw:0,4 → AK4497S) │
+│   │                                  ├──▶ /ui mq (native dual VU meters)    │
+│   │                                  └──▶ /dev/shm/k15-fft.bin (50fps L/R)  │
+│   │                                                                         │
+│   └──▶ k15-spotbridge (352 KB RAM) ◀── TCP :15442 / UDP :15443 (PC USB)     │
+│          ├──▶ /ui mq (stock UI track, cover, progress)                      │
+│          ├──▶ /dev/ws2812_pwm (6 front knob RGB LEDs, smooth crossfade)     │
+│          ├──▶ UDP :4003 (Govee LAN ON-only room lights)                     │
+│          ├──◀ fiio_ui.log (touch controls) & /dev/input/event0 (IR remote)  │
+│          └──◀ /tmp/k15-pc-ctl.sock (USB Now Playing touch controls)         │
+│                                                                             │
+│  k15-spec (1.7 MB RAM, /dev/fb0 pages 1–2, SourceHanSans, all 7 themes)     │
+│    ├── 50 fps Stereo L/R Hz/dB FFT (Streaming & USB DAC modes)              │
+│    ├── Pixel-faithful FiiO USB Now Playing screen + live Volume HUD         │
+│    └── Minimalist FiiO Lights picker UI (Knobs + Govee LAN discovery)       │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 For full protocol details, ABI notes, and the MIPS32 binary patch writeup, see [docs/TECHNICAL.md](docs/TECHNICAL.md).
@@ -91,15 +96,15 @@ For full protocol details, ABI notes, and the MIPS32 binary patch writeup, see [
 
 **Windows (PowerShell):**
 ```powershell
-git clone https://github.com/Bepsiii/fiio-k15-spotify-connect.git
-cd fiio-k15-spotify-connect
+git clone https://github.com/Bepsiii/fiio-k15-plus.git
+cd fiio-k15-plus
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 **Linux / macOS:**
 ```bash
-git clone https://github.com/Bepsiii/fiio-k15-spotify-connect.git
-cd fiio-k15-spotify-connect
+git clone https://github.com/Bepsiii/fiio-k15-plus.git
+cd fiio-k15-plus
 ./build.sh
 ```
 
