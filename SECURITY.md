@@ -10,6 +10,10 @@ As documented by the [`aundhe1m/fiio-k15-doom`](https://github.com/aundhe1m/fiio
 - This project **does not** add, modify, or remove `adbd` — it merely uses the existing stock interface to deploy userland files into `/usr/data/spotify/` without touching firmware partitions.
 - **Keep your K15 strictly on a trusted private home network** (and never expose or port-forward port `5555` to the internet).
 
+## Optional synced lyrics
+
+The native Windows companion sends the track title and artist to LRCLIB over HTTPS by default. Its exact-match query also includes the album and duration when available. This runs on track changes even if Simple mode is closed. The lookup sends no audio samples. Results are cached in memory and sent to the K15 over the local TCP connection. The player keeps the active text in `/tmp/k15-pc.lrc`. Add `--no-lyrics` to the companion command line to disable the lookup worker.
+
 ## 2. K15+ Local Network Interfaces
 
 K15+ opens the following additional local-network listeners on the K15 (for **trusted private LAN** use only):

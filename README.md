@@ -150,6 +150,10 @@ export K15_HOST=192.168.1.50
 | **Lights Screen (Govee cards)** | Tap card / tap the role pill on the right | Toggles sync for that light, or cycles its persistent color role (`Auto` / `Prim` / `Acc` / `Mix`) |
 | **USB DAC Mode (IR Remote)** | Play/Pause, Next, Previous | Controls active Windows PC media playback via SMTC |
 
+Tap the cover to switch between transport controls and Simple mode. Tap the lyrics pane to reveal the controls again. In Simple mode, the volume overlay keeps lyrics visible. The left progress bar previews the matching line as you scrub.
+
+The native Windows companion looks up track metadata on LRCLIB over HTTPS when tracks change, including when the lyrics panel is hidden. Start it with `--no-lyrics` to disable lookups. See [Security & Safety Notes](SECURITY.md) for details.
+
 With `auto_usb=1`, closing the player keeps it closed across pause/resume and brief reconnects. A stop of at least 1.5 seconds or an input change rearms automatic opening. The Format row reports the Windows shared mix rate, which can differ from the recording's sample rate.
 
 If discovery finds a different device at a saved address, the old entry keeps its alias and role with `-` as its unresolved address. Scan again when the original light is reachable. The picker never sends a power command.

@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "k15_common.h"
+#include "k15_fb.h"
 #include "k15_govee.h"
 #ifndef _WIN32
 #include "k15_fft.h"
@@ -184,10 +185,20 @@ static void test_usb_policy(void) {
     CHECK(!k15_auto_open(&a, "stopped", 0, 0, 0, 700));
     CHECK(!k15_auto_open(&a, "stopped", 0, 0, 0, 2200));
     CHECK(k15_auto_open(&a, "playing", 1, 0, 0, 2400));
-    CHECK(k15_usb_row_hit(900, 180, 700));
+    CHECK(k15_usb_row_hit(574, 180, 305));
+    CHECK(!k15_usb_row_hit(575, 180, 305));
+    CHECK(!k15_usb_seek_hit(602, 206, 285));
     CHECK(!k15_usb_row_hit(900, 180, 336));
     for (int y = 0; y < 240; ++y)
-        CHECK(!(k15_usb_row_hit(300, y, 700) && k15_usb_seek_hit(300, y, 712)));
+        CHECK(!(k15_usb_row_hit(300, y, 305) && k15_usb_seek_hit(300, y, 285)));
+
+    k15_lrc_line_t row;
+    CHECK(k15_lrc_parse_row("4294967295\t", 0, &row) && row.ms == UINT32_MAX);
+    CHECK(!k15_lrc_parse_row("4294967296\ttext", 0, &row));
+    CHECK(!k15_lrc_parse_row("-1\ttext", 0, &row));
+    CHECK(!k15_lrc_parse_row("9\ttext", 10, &row));
+    CHECK(!k15_lrc_parse_row("\ttext", 0, &row));
+    CHECK(k15_lrc_parse_row("10\ttext", 10, &row) && !strcmp(row.text, "text"));
 
     // Synced lyrics binary-search lookup (150 ms vocal downbeat lead)
     k15_lrc_line_t lrc[3] = {
@@ -201,9 +212,56 @@ static void test_usb_policy(void) {
     CHECK(k15_lrc_find_idx(lrc, 3, 14800u) == 0);
     CHECK(k15_lrc_find_idx(lrc, 3, 14900u) == 1);  // 14900 + 150 >= 15000
     CHECK(k15_lrc_find_idx(lrc, 3, 60000u) == 2);
+    CHECK(k15_lrc_find_idx(lrc, 3, UINT32_MAX) == 2);
+    lrc[1].ms = lrc[0].ms;
+    CHECK(k15_lrc_find_idx(lrc, 3, 9850u) == 1);
+}
+
+static int pan_result, pan_page;
+static int test_pan(int page) {
+    pan_page = page;
+    return pan_result;
+}
+
+// Compare every displayed pixel against the logical canvas, including the frame
+// after a failed pan. A page must retain changes since its own previous turn.
+static void test_framebuffer(void) {
+    static uint32_t pages[3 * NPIX], image[NPIX];
+    static const int rects[][4] = {
+        {0,0,1020,240}, {0,0,240,240}, {270,58,305,62}, {586,50,434,190},
+        {264,194,305,44}, {256,48,314,110}, {254,0,766,42}, {636,54,340,176},
+        {-2,-3,7,10}, {1015,235,20,15}
+    };
+    for (int nbuf = 1; nbuf <= 2; ++nbuf) {
+        k15_fb_damage_t dmg = {0};
+        int cur = 0;
+        memset(pages, 0, sizeof(pages));
+        for (int frame = 0; frame < 60; ++frame) {
+            const int *r = rects[frame % 10];
+            k15_damage_rect(&dmg, r[0], r[1], r[2], r[3]);
+            for (int y = r[1]; y < r[1]+r[3]; ++y)
+                for (int x = r[0]; x < r[0]+r[2]; ++x)
+                    if ((unsigned)x < SCR_W && (unsigned)y < SCR_H)
+                        image[y*SCR_W+x] = (uint32_t)(frame*NPIX+y*SCR_W+x+1);
+            int last = cur;
+            pan_result = frame == 13 ? -1 : 0;
+            k15_present(&dmg, image, pages, nbuf, &cur, test_pan);
+            CHECK(pan_page == (nbuf == 2 ? 2-last : 1));
+            if (pan_result) {
+                CHECK(cur == last && dmg.damage[0].any && dmg.damage[1].any);
+                continue;
+            }
+            CHECK(cur == pan_page-1);
+            for (int x = 0; x < SCR_W; ++x)
+                for (int y = 0; y < SCR_H; ++y)
+                    CHECK(pages[pan_page*NPIX+x*240+239-y] == image[y*SCR_W+x]);
+        }
+        for (int i = 0; i < NPIX; i++) CHECK(pages[i] == 0);
+    }
 }
 
 int main(void) {
+    test_framebuffer();
     test_s24le();
     test_pc_cmd_validation();
     test_utf8_decoding_and_trunc();

@@ -1148,7 +1148,7 @@ fn parse_lrc_to_wire(lrc: &str) -> Vec<u8> {
         if times.is_empty() {
             continue;
         }
-        let cleaned: String = s
+        let mut cleaned: String = s
             .chars()
             .map(|c| match c {
                 '\r' | '\n' | '\t' => ' ',
@@ -1159,6 +1159,12 @@ fn parse_lrc_to_wire(lrc: &str) -> Vec<u8> {
             .chars()
             .take(150)
             .collect();
+        // The K15 line buffer holds 159 UTF-8 bytes plus NUL.
+        if cleaned.len() > 159 {
+            let mut end = 159;
+            while !cleaned.is_char_boundary(end) { end -= 1; }
+            cleaned.truncate(end);
+        }
         for ms in times {
             entries.push((ms, cleaned.clone()));
         }
@@ -1280,10 +1286,11 @@ impl LyricsFetcher {
             let should_wake = {
                 let (lock, _) = &*bg;
                 let mut st = lock.lock().unwrap();
-                if st.cache.len() >= MAX_LYRICS_CACHE {
-                    st.cache.clear();
+                // Retry failed lookups when the track is next played.
+                if !wire.is_empty() {
+                    if st.cache.len() >= MAX_LYRICS_CACHE { st.cache.clear(); }
+                    st.cache.insert(job.key.clone(), wire.clone());
                 }
-                st.cache.insert(job.key.clone(), wire.clone());
                 if st.desired_key == job.key {
                     st.ready = Some((job.key, wire));
                     true
@@ -1569,6 +1576,7 @@ fn main() {
     let mut port: u16 = 15442;
     let mut fft_port: u16 = 15443;
     let mut device_pref = std::env::var("K15_DEVICE").unwrap_or_else(|_| "k15".to_string());
+    let mut allow_lyrics = true;
     let mut pin_app = std::env::var("K15_APP").unwrap_or_default();
 
     let args: Vec<String> = std::env::args().collect();
@@ -1594,6 +1602,10 @@ fn main() {
             "--app" if i + 1 < args.len() => {
                 pin_app = args[i + 1].clone();
                 i += 2;
+            }
+            "--no-lyrics" => {
+                allow_lyrics = false;
+                i += 1;
             }
             "--version" | "-V" => {
                 println!("k15-pc-sync {}", env!("CARGO_PKG_VERSION"));
@@ -1633,7 +1645,7 @@ fn main() {
 
     let mix_label = Arc::new(Mutex::new(String::new()));
     let fft = Arc::new(WasapiFft::new(device_pref, mix_label.clone()));
-    let lyrics = LyricsFetcher::new(wake.clone());
+    let lyrics = allow_lyrics.then(|| LyricsFetcher::new(wake.clone()));
     let selector = Arc::new(Mutex::new(SessionSelector::new(pin_app)));
     let mut hooked: Option<SessionHooks> = None;
     let addr = format!("{}:{}", host, port);
@@ -1753,7 +1765,7 @@ fn main() {
                         if send_line(&mut stream, "LYRICS 0").is_err() { break; }
                         lyrics_cleared = true;
                     }
-                    lyrics.clear();
+                    if let Some(fetcher) = &lyrics { fetcher.clear(); }
                     hooked = Some(SessionHooks::attach(sess.clone(), &wake));
                 }
 
@@ -1897,7 +1909,9 @@ fn main() {
                         }
                         lyrics_cleared = true;
                     }
-                    lyrics.request(&last_track_key, &last_title, &last_artist, &last_album, dur_ms, &wake);
+                    if let Some(fetcher) = &lyrics {
+                        fetcher.request(&last_track_key, &last_title, &last_artist, &last_album, dur_ms, &wake);
+                    }
                 } else if art_retry_due {
                     const RETRY_MS: [u64; 4] = [250, 750, 1500, 3000];
                     art_retry_stage += 1;
@@ -1906,7 +1920,7 @@ fn main() {
                         .map(|&ms| track_changed_at + Duration::from_millis(ms));
                 }
 
-                if let Some(wire) = lyrics.take_ready(&last_track_key) {
+                if let Some(wire) = lyrics.as_ref().and_then(|l| l.take_ready(&last_track_key)) {
                     if !wire.is_empty() {
                         if send_line(&mut stream, &format!("LYRICS {}", wire.len())).is_err()
                             || stream.write_all(&wire).is_err()
@@ -1959,7 +1973,7 @@ fn main() {
                     if send_line(&mut stream, "LYRICS 0").is_err() { break; }
                     lyrics_cleared = true;
                 }
-                lyrics.clear();
+                if let Some(fetcher) = &lyrics { fetcher.clear(); }
                 last_thumb_hash = 0;
                 last_meta_key.clear();
                 last_track_key.clear();
@@ -2060,6 +2074,16 @@ mod tests {
         assert!(matches_device("Headphones", "phones"));
         assert_eq!(format_mix(44100), "Windows Mix 44.1K");
         assert_eq!(format_mix(192000), "Windows Mix 192K");
+    }
+
+    #[test]
+    fn lrc_wire_fits_embedded_utf8_buffer() {
+        let input = format!("[00:01.00]{}\n[00:02.00]End", "\u{1F7E6}".repeat(140));
+        let wire = String::from_utf8(parse_lrc_to_wire(&input)).unwrap();
+        let rows: Vec<_> = wire.lines().collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].split_once('\t').unwrap().1.len(), 156);
+        assert_eq!(rows[1], "2000\tEnd");
     }
 
     #[test]

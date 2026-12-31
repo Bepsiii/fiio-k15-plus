@@ -160,6 +160,17 @@ typedef struct {
     char text[K15_LYRIC_TEXT_MAX];
 } k15_lrc_line_t;
 
+// Keep timestamps ordered for binary search, including duplicate cues.
+static inline int k15_lrc_parse_row(const char *row, uint32_t last_ms, k15_lrc_line_t *out) {
+    size_t n = strspn(row, "0123456789");
+    if (!n || n > 10 || row[n] != '\t') return 0;
+    unsigned long long ms = strtoull(row, NULL, 10);
+    if (ms > UINT32_MAX || ms < last_ms || strchr(row + n + 1, '\t')) return 0;
+    out->ms = (uint32_t)ms;
+    k15_utf8_copy_trunc(out->text, sizeof(out->text), row + n + 1);
+    return 1;
+}
+
 // Find the active synced lyric index for pos_ms (returns -1 before the first line).
 // Uses a 150 ms lead so lines snap crisply on the vocal downbeat.
 static inline int k15_lrc_find_idx(const k15_lrc_line_t *lines, int count, uint32_t pos_ms) {
