@@ -1,45 +1,49 @@
-# Security & Safety Notes
+# K15+ security and privacy
 
-> **Read this before running anything on your FiiO K15.**
+[Home](README.md) · [User guide](docs/GUIDE.md) · [Technical reference](docs/TECHNICAL.md)
 
-## 1. Stock FiiO K15 Network ADB Exposure (Port 5555)
+K15+ is an unofficial experiment for a K15 on a **trusted private network**. Start with the physical volume low. The Connect launcher requests an initial software volume of 100. Confirm the selected output and level before listening.
 
-As documented by the [`aundhe1m/fiio-k15-doom`](https://github.com/aundhe1m/fiio-k15-doom) project, stock FiiO K15 firmware (tested on v159) runs an **unauthenticated root `adbd` daemon on TCP port 5555** over Wi-Fi and Ethernet.
+## Network boundaries
 
-- Anyone on the same local network can obtain a root shell on the K15 over port 5555 without a password.
-- This project **does not** add, modify, or remove `adbd` — it merely uses the existing stock interface to deploy userland files into `/usr/data/spotify/` without touching firmware partitions.
-- **Keep your K15 strictly on a trusted private home network** (and never expose or port-forward port `5555` to the internet).
+[aundhe1m’s K15 development notes](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/development.md) document stock network ADB access. On the tested v159 setup, a host that can reach TCP 5555 can obtain a privileged shell without a password. K15+ uses this existing service for deployment. Stopping K15+ leaves stock ADB running.
 
-## Optional synced lyrics
+Keep untrusted devices off this network. Do not forward these ports to the internet. The companion protocol has no login or transport encryption. Anyone with network access to the bridge could interfere with the display or replace the current companion connection. Use one companion at a time.
 
-The native Windows companion sends the track title and artist to LRCLIB over HTTPS by default. Its exact-match query also includes the album and duration when available. This runs on track changes even if Simple mode is closed. The lookup sends no audio samples. Results are cached in memory and sent to the K15 over the local TCP connection. The player keeps the active text in `/tmp/k15-pc.lrc`. Add `--no-lyrics` to the companion command line to disable the lookup worker.
+| Interface | What crosses it |
+|---|---|
+| Stock TCP 5555 | Privileged deployment and diagnostics over network ADB |
+| K15 TCP 15442 | Active PC sends metadata, timing, artwork and optional lyrics. K15 sends transport commands and requests spectrum updates. |
+| K15 UDP 15443 | Stereo frequency levels. The active TCP peer address must match. This filter does not establish identity. |
+| Govee UDP 4001–4003 | Optional multicast discovery, replies, status queries and colours on the LAN |
+| Local Unix socket `/tmp/k15-pc-ctl.sock` | Renderer commands to the bridge, mode `0600` |
 
-## 2. K15+ Local Network Interfaces
+The Windows companion analyses the selected output only when the spectrum is requested. Its UDP payload contains levels from the endpoint mix, which may include other apps. The USB audio stream goes directly to the DAC. Neither this packet nor a lyric lookup contains raw PCM.
 
-K15+ opens the following additional local-network listeners on the K15 (for **trusted private LAN** use only):
+## Lyrics
 
-- **TCP `15442` (`k15-spotbridge`):** Accepts metadata, 240×240 Baseline JPEG artwork, and playback commands from the Windows PC USB DAC companion (`k15-pc-sync`).
-- **UDP `15443` (`k15-spotbridge`):** Receives on-demand 50 fps stereo FFT packets from the Windows PC companion. Packets are filtered to match the active TCP companion's peer IP (a consistency filter, not cryptographic authentication).
-- **UDP `4001–4003` (Govee LAN, optional):** Local multicast discovery (`239.255.255.250:4001`) and ON-only status/color queries (`4002–4003`) when Govee room sync is enabled.
+The native Windows companion contacts **[LRCLIB](https://lrclib.net/)** over HTTPS when tracks change, even with Simple mode closed. The exact lookup sends title and artist, with album and duration when available. Fallback search sends title and artist. Results are cached in PC memory. Timed text goes over the local TCP connection to `/tmp/k15-pc.lrc`.
 
-Do **not** expose these ports to untrusted networks or forward them to the internet.
+To disable lookups, add `--no-lyrics` to the native executable’s arguments. The installer starts the default configuration immediately. If you require **no lookups from first use**, use the [manual launch instructions](docs/GUIDE.md#manual-launch-without-lyrics) and skip the standard installer. For a scheduled task, retain the option in its action and check it after reinstalls. See [Windows settings](docs/GUIDE.md#windows-companion).
 
-## 3. Safety & Recovery Rules
+## Storage and removal
 
-This project is designed for **zero firmware modification and full reversibility**:
+“Zero-flash” means **no firmware flashing**. It does not mean zero writes to data storage. The K15 software runs in userspace, interacts with the display, input, audio and lighting drivers and leaves stock executable files, boot scripts and firmware partitions in place.
 
-- **Zero firmware modification:** Nothing is ever written to NAND firmware partitions (`/dev/mtd*`), `mq_ui`, `mq_player`, kernel, rootfs, or recovery.
-- **Contained footprint:** Every deployed binary and config file lives inside `/usr/data/spotify/` (plus ephemeral runtime files in `/tmp` and `/dev/shm`). Native Spotify album art is written to FiiO's existing `/usr/data/fiio/cover.jpg` path as required by stock `mq_ui`.
-- **Instant stop / recovery:**
-  - Rebooting the K15 stops everything immediately (since nothing is hooked into boot init scripts).
-  - Running `/usr/data/spotify/stop.sh && rm -rf /usr/data/spotify` (or `./deploy.ps1 uninstall` / `./deploy.sh uninstall`) removes all traces cleanly.
-- **Things you must NEVER do on the K15:**
-  - Do **not** create `/usr/data/disableadb` (it disables `adbd` on boot and removes your shell access).
-  - Do **not** kill `mq_player` manually or write directly to `/dev/mtd*`.
-  - Always start with **low volume** on your K15 when testing audio changes to protect your headphones, IEMs, and speakers.
+| Location | Contents and cleanup |
+|---|---|
+| `/usr/data/spotify/` | K15+ binaries, launcher scripts, `lights.conf` and the player cache. The K15 uninstaller deletes this directory, including preferences and saved sign-in. |
+| `/usr/data/spotify/cache/` | Player credentials and volume can persist across reboots. The offline cache links into RAM. |
+| `/usr/data/fiio/cover.jpg` | Stock Streaming artwork location. A cover may remain or be replaced by the stock player. Uninstall does not restore a previous cover. |
+| `/tmp` and `/dev/shm` | Playback state, covers, timed text, sockets, logs, temporary cache and spectrum buffers. Some temporary data can remain after stop or uninstall until reboot. |
+| Windows | The sign-in task and staged files under `%LOCALAPPDATA%\FiiO-K15-Sync` are removed by [the separate PC uninstaller](pc/uninstall-autostart.ps1). |
+| Build computer | Local deployment keys, downloads, Python environment, build outputs and any backups remain under your control. |
 
-## 4. Credentials & Privacy
+Rebooting the DAC ends K15+ until the next start. A reboot leaves installed files and saved credentials intact. To forget the saved Spotify login while keeping the install, stop K15+, remove only `/usr/data/spotify/cache/credentials.json` on your own unit and start K15+ again. See [maintenance and removal](docs/GUIDE.md#maintenance-and-removal).
 
-- Spotify Connect credentials are cached locally on your K15 inside `/usr/data/spotify/cache/credentials.json` (generated by `librespot` on first Connect handoff).
-- Never share or commit your `/usr/data/spotify/cache/` directory, `.adbkey`, or device logs containing tokens.
-- To sign out of Spotify on the K15, simply delete `/usr/data/spotify/cache/credentials.json` and restart `/usr/data/spotify/run.sh`.
+## Safe diagnostics
+
+- Do not modify firmware partitions, root filesystems, boot scripts, `mq_ui` or `mq_player`. Avoid creating the stock ADB-disable flag, which can prevent further access after boot.
+- Keep ADB keys, the player cache, access tokens, light identities and aliases, local addresses, raw captures and playback logs private. The status command can include track metadata.
+- Use sample data for public screenshots. Check filenames, visible text and embedded metadata. The [README gallery](README.md#screenshots) uses sample data from the renderer.
+- If something goes wrong, stop the suite or reboot the K15, then check stock playback before retrying. Report a minimal, redacted description with firmware and K15+ versions.
