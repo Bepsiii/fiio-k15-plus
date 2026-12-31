@@ -241,28 +241,31 @@ unsafe fn run_wasapi_session(
         return false;
     }
 
-    // Precompute 64 log-spaced band bin ranges (28 Hz .. 18 kHz) matching k15-vumeter
-    let mut b0 = [1usize; NBANDS];
-    let mut b1 = [1usize; NBANDS];
+    // Precompute 64 log-spaced band bin edges (28 Hz .. 18 kHz) matching k15-vumeter.c exactly
+    let mut band_lo_bin = [1.0f32; NBANDS];
+    let mut band_hi_bin = [1.0f32; NBANDS];
     let mut tilt = [0.0f32; NBANDS];
     let f_min = 28.0f64;
     let f_max = 18000.0f64.min(sr * 0.48);
+    let bin_hz = sr / (NFFT as f64);
     for b in 0..NBANDS {
         let f_lo = f_min * (f_max / f_min).powf(b as f64 / NBANDS as f64);
         let f_hi = f_min * (f_max / f_min).powf((b + 1) as f64 / NBANDS as f64);
         let f_mid = (f_lo * f_hi).sqrt();
-        let k0 = ((f_lo * NFFT as f64 / sr).floor() as usize).max(1);
-        let k1 = ((f_hi * NFFT as f64 / sr).ceil() as usize)
-            .max(k0)
-            .min(NFFT / 2 - 1);
-        b0[b] = k0;
-        b1[b] = k1;
-        tilt[b] = if f_mid > 180.0 {
-            (2.8 * (f_mid / 180.0).log2()) as f32
+        band_lo_bin[b] = (f_lo / bin_hz) as f32;
+        band_hi_bin[b] = (f_hi / bin_hz) as f32;
+        let oct = if f_mid > 180.0 {
+            (f_mid / 180.0).log2() as f32
         } else {
             0.0
         };
+        tilt[b] = 8.0 + oct * 2.8;
     }
+
+    let mut mag2_l = [0.0f32; NFFT / 2 + 1];
+    let mut mag2_r = [0.0f32; NFFT / 2 + 1];
+    let inv_norm = 4.0f32 / (NFFT as f32);
+    let inv_norm2 = inv_norm * inv_norm;
 
     let mut wr = 0usize;
     let mut last_send = Instant::now();
@@ -270,8 +273,6 @@ unsafe fn run_wasapi_session(
     let mut sent_silence = false;
     ring_l.fill(0.0);
     ring_r.fill(0.0);
-    let scale = 1.0f32 / (NFFT as f32 * 0.25);
-    let scale2 = scale * scale;
 
     while running.load(Ordering::Relaxed) {
         let mut next_pkt = match capture.GetNextPacketSize() {
@@ -382,30 +383,69 @@ unsafe fn run_wasapi_session(
             }
             fft_radix2(re, im);
 
+            mag2_l[0] = (re[0] * re[0]) * inv_norm2;
+            mag2_r[0] = (im[0] * im[0]) * inv_norm2;
+            for k in 1..(NFFT / 2) {
+                let nk = NFFT - k;
+                let lr = 0.5 * (re[k] + re[nk]);
+                let li = 0.5 * (im[k] - im[nk]);
+                let rr = 0.5 * (im[k] + im[nk]);
+                let ri = 0.5 * (re[nk] - re[k]);
+                mag2_l[k] = (lr * lr + li * li) * inv_norm2;
+                mag2_r[k] = (rr * rr + ri * ri) * inv_norm2;
+            }
+            mag2_l[NFFT / 2] = (re[NFFT / 2] * re[NFFT / 2]) * inv_norm2;
+            mag2_r[NFFT / 2] = (im[NFFT / 2] * im[NFFT / 2]) * inv_norm2;
+
             for b in 0..NBANDS {
-                let (mut pl, mut pr) = (0.0f32, 0.0f32);
-                for k in b0[b]..=b1[b] {
-                    let nk = NFFT - k;
-                    let xr = 0.5 * (re[k] + re[nk]);
-                    let xi = 0.5 * (im[k] - im[nk]);
-                    let yr = 0.5 * (im[k] + im[nk]);
-                    let yi = 0.5 * (re[nk] - re[k]);
-                    let ml = xr * xr + xi * xi;
-                    let mr = yr * yr + yi * yi;
-                    if ml > pl {
-                        pl = ml;
+                let lo = band_lo_bin[b];
+                let hi = band_hi_bin[b];
+                let k0 = (lo.floor() as usize).max(1);
+                let k1 = (hi.ceil() as usize).min(NFFT / 2).max(k0);
+
+                let (pwr_l, pwr_r) = if hi - lo < 1.0 {
+                    let mid = 0.5 * (lo + hi);
+                    let mut km = mid.floor() as isize;
+                    let mut frac = mid - (km as f32);
+                    if km < 1 {
+                        km = 1;
+                        frac = 0.0;
                     }
-                    if mr > pr {
-                        pr = mr;
+                    if km >= (NFFT / 2) as isize {
+                        km = (NFFT / 2 - 1) as isize;
+                        frac = 1.0;
                     }
-                }
-                let db_l = if pl > 1e-12 {
-                    (10.0 * (pl * scale2).log10() + tilt[b]).clamp(-72.0, 0.0)
+                    let ku = km as usize;
+                    (
+                        mag2_l[ku] * (1.0 - frac) + mag2_l[ku + 1] * frac,
+                        mag2_r[ku] * (1.0 - frac) + mag2_r[ku + 1] * frac,
+                    )
+                } else {
+                    let (mut sl, mut ml, mut sr_sum, mut mr) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    let cnt = (k1 - k0 + 1) as f32;
+                    for k in k0..=k1 {
+                        sl += mag2_l[k];
+                        if mag2_l[k] > ml {
+                            ml = mag2_l[k];
+                        }
+                        sr_sum += mag2_r[k];
+                        if mag2_r[k] > mr {
+                            mr = mag2_r[k];
+                        }
+                    }
+                    (
+                        (sl / cnt) * 0.45 + ml * 0.55,
+                        (sr_sum / cnt) * 0.45 + mr * 0.55,
+                    )
+                };
+
+                let db_l = if pwr_l > 1e-8 {
+                    (10.0 * pwr_l.log10() + tilt[b]).clamp(-72.0, 0.0)
                 } else {
                     -72.0
                 };
-                let db_r = if pr > 1e-12 {
-                    (10.0 * (pr * scale2).log10() + tilt[b]).clamp(-72.0, 0.0)
+                let db_r = if pwr_r > 1e-8 {
+                    (10.0 * pwr_r.log10() + tilt[b]).clamp(-72.0, 0.0)
                 } else {
                     -72.0
                 };

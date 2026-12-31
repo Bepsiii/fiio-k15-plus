@@ -16,35 +16,24 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "k15_fft.h"
 
 #define FRAME_BYTES     6          // 2 channels * 3 bytes (S24_3LE)
 #define FFT_N           1024       // 43.07 Hz bin spacing @ 44.1 kHz
-#define READ_FRAMES     512        // ~11.6 ms read chunks for snappy 50 fps FFT hops
+#define READ_FRAMES     512        // ~11.6 ms read chunks
 #define CHUNK_BYTES     (READ_FRAMES * FRAME_BYTES)
 #define VU_INTERVAL_MS  55         // ~18 fps for analog VU needles
-#define FFT_INTERVAL_MS 20         // 50 fps overlapping FFT for snappy reactivity
-#define SPEC_BANDS      64
+#define FFT_HOP_FRAMES  882        // Exact 50.0 Hz hop @ 44.1 kHz (882 / 44100 = 20.0 ms)
+#define SPEC_BANDS      FFT_BANDS
 #define SAMPLE_RATE     44100.0f
 #define F_MIN           28.0f
 #define F_MAX           18000.0f
 
-#define FFT_SHM_PATH    "/dev/shm/k15-fft.bin"
 #define SPEC_ON_FLAG    "/tmp/k15-spec.on"
-#define FFT_MAGIC       0x4B313553u // "K15S" (Stereo)
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
-
-typedef struct {
-    uint32_t magic;
-    uint32_t seq;
-    uint64_t ts_ms;
-    float left_db;
-    float right_db;
-    float bands_l[SPEC_BANDS];
-    float bands_r[SPEC_BANDS];
-} k15_fft_shm_t;
 
 static mqd_t g_ui_mq = (mqd_t)-1;
 static volatile sig_atomic_t g_stop = 0;
@@ -192,18 +181,6 @@ static void compute_stereo_fft_bands(const float *ring_l, const float *ring_r, i
     }
 }
 
-static k15_fft_shm_t *open_fft_shm(void) {
-    int fd = open(FFT_SHM_PATH, O_RDWR | O_CREAT, 0666);
-    if (fd < 0) return NULL;
-    if (ftruncate(fd, (off_t)sizeof(k15_fft_shm_t)) != 0) { close(fd); return NULL; }
-    void *m = mmap(NULL, sizeof(k15_fft_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return NULL;
-    k15_fft_shm_t *shm = (k15_fft_shm_t *)m;
-    shm->magic = FFT_MAGIC;
-    return shm;
-}
-
 static void send_vu(int l_db, int r_db) {
     if (g_ui_mq == (mqd_t)-1) {
         g_ui_mq = mq_open("/ui", O_WRONLY | O_NONBLOCK);
@@ -259,7 +236,7 @@ int main(int argc, char **argv) {
     signal(SIGHUP, on_term);
 
     init_fft_tables();
-    k15_fft_shm_t *shm = open_fft_shm();
+    k15_fft_shm_t *shm = k15_fft_open_writer(FFT_SHM_SPOT_PATH);
 
     int pfd[2];
     if (pipe(pfd) != 0) { perror("pipe"); return 1; }
@@ -293,8 +270,8 @@ int main(int argc, char **argv) {
     float smooth_l = -100.0f, smooth_r = -100.0f;
     int last_sent_l = -100, last_sent_r = -100;
     uint64_t last_vu_send = mono_ms();
-    uint64_t last_fft_send = last_vu_send;
     uint64_t last_spec_check = 0;
+    size_t fft_hop_frames = 0;
     int spec_enabled = 0;
 
     int write_err = 0;
@@ -335,6 +312,15 @@ int main(int argc, char **argv) {
                 ring_l[ring_pos] = (float)li * inv_fs;
                 ring_r[ring_pos] = (float)ri * inv_fs;
                 ring_pos = (ring_pos + 1) & (FFT_N - 1);
+                fft_hop_frames++;
+                if (shm && fft_hop_frames >= FFT_HOP_FRAMES) {
+                    fft_hop_frames = 0;
+                    float bl[SPEC_BANDS], br[SPEC_BANDS];
+                    compute_stereo_fft_bands(ring_l, ring_r, ring_pos, bl, br);
+                    k15_fft_publish(shm, mono_ms(), smooth_l, smooth_r, bl, br);
+                }
+            } else {
+                fft_hop_frames = 0;
             }
         }
 
@@ -366,26 +352,13 @@ int main(int argc, char **argv) {
             last_vu_send = now;
         }
 
-        if (spec_enabled && shm && (now - last_fft_send >= FFT_INTERVAL_MS)) {
-            float bl[SPEC_BANDS], br[SPEC_BANDS];
-            compute_stereo_fft_bands(ring_l, ring_r, ring_pos, bl, br);
-            memcpy(shm->bands_l, bl, sizeof(bl));
-            memcpy(shm->bands_r, br, sizeof(br));
-            shm->left_db = smooth_l;
-            shm->right_db = smooth_r;
-            shm->ts_ms = now;
-            shm->seq++;
-            last_fft_send = now;
-        }
     }
 
     send_vu(-100, -100);
     if (shm) {
-        for (int b = 0; b < SPEC_BANDS; b++) { shm->bands_l[b] = -72.0f; shm->bands_r[b] = -72.0f; }
-        shm->left_db = -100.0f;
-        shm->right_db = -100.0f;
-        shm->ts_ms = mono_ms();
-        shm->seq++;
+        float floor_b[SPEC_BANDS];
+        for (int b = 0; b < SPEC_BANDS; b++) floor_b[b] = -72.0f;
+        k15_fft_publish(shm, mono_ms(), -100.0f, -100.0f, floor_b, floor_b);
         munmap(shm, sizeof(k15_fft_shm_t));
     }
     if (g_ui_mq != (mqd_t)-1) mq_close(g_ui_mq);

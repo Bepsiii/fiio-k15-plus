@@ -36,6 +36,7 @@
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
+#include "k15_fft.h"
 #include "k15_lights.h"
 
 #define PANEL_W 240
@@ -65,25 +66,13 @@
 #define UI_LOG_PATH     "/usr/data/fiio/log/fiio_ui.log"
 #define PLAYER_LOG_PATH "/usr/data/fiio/log/fiio_player.log"
 #define THEME_PATH   "/usr/data/fiio/theme"
-#define FFT_SHM_PATH "/dev/shm/k15-fft.bin"
 #define SPEC_ON_FLAG "/tmp/k15-spec.on"
 #define FIIO_FONT    "/usr/project/config/fonts/SourceHanSans-Regular.ttc"
 #define FALLBACK_FONT "/usr/data/spotify/font-bold.ttf"
 #define PC_STATE_PATH "/tmp/k15-pc.state"
 #define PC_COVER_PATH "/tmp/k15-pc.jpg"
 #define PC_CTL_SOCK   "/tmp/k15-pc-ctl.sock"
-#define FFT_MAGIC    0x4B313553u // "K15S"
 #define USB_ART_SZ   240
-
-typedef struct {
-    uint32_t magic;
-    uint32_t seq;
-    uint64_t ts_ms;
-    float left_db;
-    float right_db;
-    float bands_l[SRC_BANDS];
-    float bands_r[SRC_BANDS];
-} k15_fft_shm_t;
 
 typedef struct {
     uint8_t *buf;
@@ -133,6 +122,8 @@ static int lights_mode = 0;
 static int usb_mode = 0;       // 1 = showing USB PC Now Playing screen
 static int lights_return_usb = 0;
 static int lights_scanning = 0;
+static int g_scan_pipe_fd = -1;
+static pid_t g_scan_pid = -1;
 static int cur_input_mode = 7; // 1 = USB DAC, 7 = Streaming
 static lights_cfg_t g_lcfg;
 static uint8_t g_ui_c1[3] = { 0, 140, 255 };
@@ -1169,23 +1160,137 @@ static int in_box(int x, int y, int bx, int by, int bw, int bh) {
     return (x >= bx && x < bx + bw && y >= by && y < by + bh);
 }
 
+typedef struct {
+    lights_cfg_t cfg;
+    int save_needed;
+} scan_result_t;
+
+static void cancel_govee_bg_scan(void) {
+    if (g_scan_pipe_fd >= 0) {
+        close(g_scan_pipe_fd);
+        g_scan_pipe_fd = -1;
+    }
+    if (g_scan_pid > 0) {
+        kill(g_scan_pid, SIGTERM);
+        g_scan_pid = -1;
+    }
+    lights_scanning = 0;
+}
+
+static void start_govee_bg_job(int full_scan, int wait_ms) {
+    cancel_govee_bg_scan();
+    int pfd[2];
+    if (pipe(pfd) != 0) return;
+    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+
+    lights_cfg_t snap = g_lcfg;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        scan_result_t res;
+        res.cfg = snap;
+        res.save_needed = 0;
+        if (full_scan) {
+            int ch = govee_scan_and_merge(&res.cfg, wait_ms);
+            if (ch > 0) res.save_needed = 1;
+        } else {
+            govee_query_status(&res.cfg, wait_ms);
+        }
+        const uint8_t *p = (const uint8_t *)&res;
+        size_t rem = sizeof(res);
+        while (rem > 0) {
+            ssize_t w = write(pfd[1], p, rem);
+            if (w <= 0) break;
+            p += w;
+            rem -= (size_t)w;
+        }
+        close(pfd[1]);
+        _exit(0);
+    } else if (pid > 0) {
+        close(pfd[1]);
+        g_scan_pipe_fd = pfd[0];
+        g_scan_pid = pid;
+        lights_scanning = full_scan ? 1 : 0;
+    } else {
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+}
+
+static void poll_govee_bg_job(void) {
+    if (g_scan_pipe_fd < 0) return;
+    static scan_result_t rx_buf;
+    static size_t rx_got = 0;
+    uint8_t *dst = (uint8_t *)&rx_buf;
+    for (;;) {
+        ssize_t r = read(g_scan_pipe_fd, dst + rx_got, sizeof(rx_buf) - rx_got);
+        if (r > 0) {
+            rx_got += (size_t)r;
+            if (rx_got >= sizeof(rx_buf)) {
+                // Merge discovered IPs/SKUs/IDs/power_on while keeping any live toggle edits
+                for (int i = 0; i < rx_buf.cfg.govee_count; i++) {
+                    const govee_dev_t *src = &rx_buf.cfg.govee[i];
+                    int found = -1;
+                    for (int j = 0; j < g_lcfg.govee_count; j++) {
+                        if ((src->id[0] && g_lcfg.govee[j].id[0] && strcmp(src->id, g_lcfg.govee[j].id) == 0) ||
+                            strcmp(src->ip, g_lcfg.govee[j].ip) == 0) {
+                            found = j;
+                            break;
+                        }
+                    }
+                    if (found >= 0) {
+                        strncpy(g_lcfg.govee[found].ip, src->ip, sizeof(g_lcfg.govee[found].ip) - 1);
+                        strncpy(g_lcfg.govee[found].sku, src->sku, sizeof(g_lcfg.govee[found].sku) - 1);
+                        if (src->id[0]) strncpy(g_lcfg.govee[found].id, src->id, sizeof(g_lcfg.govee[found].id) - 1);
+                        g_lcfg.govee[found].power_on = src->power_on;
+                    } else if (g_lcfg.govee_count < MAX_GOVEE_DEVS) {
+                        g_lcfg.govee[g_lcfg.govee_count++] = *src;
+                    }
+                }
+                if (rx_buf.save_needed) lights_save_cfg(&g_lcfg);
+                rx_got = 0;
+                close(g_scan_pipe_fd);
+                g_scan_pipe_fd = -1;
+                g_scan_pid = -1;
+                lights_scanning = 0;
+                g_ui_dirty = 1;
+                return;
+            }
+        } else if (r == 0) {
+            rx_got = 0;
+            close(g_scan_pipe_fd);
+            g_scan_pipe_fd = -1;
+            g_scan_pid = -1;
+            lights_scanning = 0;
+            g_ui_dirty = 1;
+            return;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            rx_got = 0;
+            close(g_scan_pipe_fd);
+            g_scan_pipe_fd = -1;
+            g_scan_pid = -1;
+            lights_scanning = 0;
+            g_ui_dirty = 1;
+            return;
+        }
+    }
+}
+
 static void enter_lights_ui(void) {
     lights_mode = 1;
     set_spec_flag(0); // Pause FFT capture while Lights panel is open
     lights_load_cfg(&g_lcfg);
     lights_read_colors(g_ui_c1, g_ui_c2);
+    // Launch non-blocking background discovery / status query (UI stays 100% responsive!)
     if (g_lcfg.govee_count == 0) {
-        lights_scanning = 1;
-        render_lights_ui();
-        fb_present(canvas);
-        govee_scan_and_merge(&g_lcfg, 1400);
-        lights_save_cfg(&g_lcfg);
-        lights_scanning = 0;
+        start_govee_bg_job(1, 1400);
     } else {
-        render_lights_ui();
-        fb_present(canvas);
-        govee_query_status(&g_lcfg, 350);
+        start_govee_bg_job(0, 350);
     }
+    g_ui_dirty = 1;
     render_lights_ui();
     fb_present(canvas);
 }
@@ -1415,16 +1520,12 @@ static void handle_lights_tap(int x, int y) {
         g_ui_dirty = 1;
         return;
     }
-    // Header right "Scan"
+    // Header right "Scan" (non-blocking background discovery!)
     if (in_box(x, y, 860, 42, 144, 48)) {
-        lights_scanning = 1;
-        render_lights_ui();
-        fb_present(canvas);
-        govee_scan_and_merge(&g_lcfg, 1600);
-        lights_save_cfg(&g_lcfg);
-        lights_scanning = 0;
-        render_lights_ui();
-        fb_present(canvas);
+        if (!lights_scanning) {
+            start_govee_bg_job(1, 1600);
+            g_ui_dirty = 1;
+        }
         return;
     }
     // Left row 1: Knob LEDs toggle switch
@@ -1619,22 +1720,9 @@ static void seed_vu_state(int *vu_on, uint64_t *vu_since_ms) {
     fclose(f);
 }
 
-static k15_fft_shm_t *map_fft_shm(void) {
-    int fd = open(FFT_SHM_PATH, O_RDONLY);
-    if (fd < 0) return NULL;
-    struct stat sb;
-    if (fstat(fd, &sb) != 0 || sb.st_size < (off_t)sizeof(k15_fft_shm_t)) {
-        close(fd);
-        return NULL;
-    }
-    void *m = mmap(NULL, sizeof(k15_fft_shm_t), PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return NULL;
-    return (k15_fft_shm_t *)m;
-}
-
 static void close_spec(int animate) {
     if (!spec_visible) return;
+    cancel_govee_bg_scan();
     if (animate) {
         snapshot_page0();
         animate_slide(0, open_swipe_dir);
@@ -1659,6 +1747,7 @@ int main(void) {
     signal(SIGTERM, on_sig);
     signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN); // auto-reap short-lived background Govee scan workers
 
     set_spec_flag(0);
     if (fb_init() != 0) return 1;
@@ -1680,7 +1769,8 @@ int main(void) {
     log_tail_t ptail = {0};
     tail_open_path(&ptail, PLAYER_LOG_PATH, 1);
 
-    k15_fft_shm_t *shm = map_fft_shm();
+    const k15_fft_shm_t *shm_spot = k15_fft_open_reader(FFT_SHM_SPOT_PATH);
+    const k15_fft_shm_t *shm_usb  = k15_fft_open_reader(FFT_SHM_USB_PATH);
     float disp_l[VIS_BANDS], peak_l[VIS_BANDS], disp_r[VIS_BANDS], peak_r[VIS_BANDS];
     for (int i = 0; i < VIS_BANDS; i++)
         disp_l[i] = peak_l[i] = disp_r[i] = peak_r[i] = DB_MIN;
@@ -1693,6 +1783,7 @@ int main(void) {
     int last_tap_x = 0, last_tap_y = 0;
 
     uint64_t last_draw_ms = 0;
+    uint64_t next_fft_ms = 0;
     uint64_t last_shm_try = 0;
     uint64_t last_mode_poll = mono_ms();
     uint64_t last_usb_hash = 0;
@@ -1701,18 +1792,34 @@ int main(void) {
     int fft_silent = 0;
 
     while (!g_quit) {
-        struct pollfd pfds[2];
-        int n = 0, key_i = -1, touch_i = -1;
-        if (key_fd >= 0)   { key_i = n;   pfds[n].fd = key_fd;   pfds[n].events = POLLIN; n++; }
-        if (touch_fd >= 0) { touch_i = n; pfds[n].fd = touch_fd; pfds[n].events = POLLIN; n++; }
+        struct pollfd pfds[3];
+        int n = 0, key_i = -1, touch_i = -1, scan_i = -1;
+        if (key_fd >= 0)         { key_i   = n; pfds[n].fd = key_fd;         pfds[n].events = POLLIN; n++; }
+        if (touch_fd >= 0)       { touch_i = n; pfds[n].fd = touch_fd;       pfds[n].events = POLLIN; n++; }
+        if (g_scan_pipe_fd >= 0) { scan_i  = n; pfds[n].fd = g_scan_pipe_fd; pfds[n].events = POLLIN; n++; }
 
+        uint64_t t_pre = mono_ms();
         int poll_ms = 200; // Closed: touch/key wake poll() with 0 ms latency
         if (spec_visible) {
-            if (lights_mode || usb_mode) poll_ms = prev_vol_active ? 30 : 120;
-            else                         poll_ms = (fft_silent && !prev_vol_active) ? 80 : 16;
+            if (lights_mode || usb_mode) {
+                poll_ms = prev_vol_active ? 30 : 120;
+            } else if (fft_silent && !prev_vol_active) {
+                poll_ms = 80;
+            } else {
+                // Exact monotonic deadline pacing for steady 50.0 fps FFT
+                if (next_fft_ms > t_pre) {
+                    uint64_t rem = next_fft_ms - t_pre;
+                    poll_ms = (rem > 20) ? 20 : (int)rem;
+                } else {
+                    poll_ms = 1;
+                }
+            }
         }
         poll(pfds, (nfds_t)n, poll_ms);
         uint64_t now = mono_ms();
+        if (scan_i >= 0 && (pfds[scan_i].revents & (POLLIN | POLLHUP | POLLERR))) {
+            poll_govee_bg_job();
+        }
 
         int prev_mode = cur_input_mode;
         tail_poll_vu(&tail, &vu_on, &vu_since_ms);
@@ -1892,18 +1999,24 @@ int main(void) {
                     fb_present(canvas);
                 }
             } else {
-                if ((!shm || shm->magic != FFT_MAGIC) && now - last_shm_try >= 300) {
+                const k15_fft_shm_t **shm_slot = (cur_input_mode == 1) ? &shm_usb : &shm_spot;
+                const char *shm_path = (cur_input_mode == 1) ? FFT_SHM_USB_PATH : FFT_SHM_SPOT_PATH;
+                if ((!*shm_slot || (*shm_slot)->magic != FFT_MAGIC) && now - last_shm_try >= 300) {
                     last_shm_try = now;
-                    if (shm) { munmap(shm, sizeof(k15_fft_shm_t)); shm = NULL; }
-                    shm = map_fft_shm();
+                    if (*shm_slot) { munmap((void *)*shm_slot, sizeof(k15_fft_shm_t)); *shm_slot = NULL; }
+                    *shm_slot = k15_fft_open_reader(shm_path);
                 }
 
-                int fresh = (shm && shm->magic == FFT_MAGIC && (now - shm->ts_ms) < 400);
+                k15_fft_shm_t snap;
+                int fresh = 0;
+                if (*shm_slot && k15_fft_read_snapshot(*shm_slot, &snap) && (now - snap.ts_ms) < 400) {
+                    fresh = 1;
+                }
                 float tl[VIS_BANDS], tr[VIS_BANDS];
                 int has_input = 0;
                 if (fresh) {
-                    sample_bands(shm->bands_l, tl);
-                    sample_bands(shm->bands_r, tr);
+                    sample_bands(snap.bands_l, tl);
+                    sample_bands(snap.bands_r, tr);
                     for (int i = 0; i < VIS_BANDS; i++) {
                         if (tl[i] > DB_MIN + 0.25f || tr[i] > DB_MIN + 0.25f) {
                             has_input = 1;
@@ -1916,38 +2029,39 @@ int main(void) {
 
                 if (has_input) fft_silent = 0;
                 uint64_t min_interval = (fft_silent && !vol_active) ? 500ULL : 20ULL;
-                if (g_vol_dirty || g_ui_dirty || has_input || (now - last_draw_ms >= min_interval)) {
-                    if (!has_input && !g_vol_dirty && !g_ui_dirty && (now - last_draw_ms < min_interval)) {
-                        /* throttled */
-                    } else if (now - last_draw_ms >= 20 || g_vol_dirty || g_ui_dirty) {
-                        g_vol_dirty = 0;
-                        g_ui_dirty = 0;
-                        last_draw_ms = now;
+                int due = (fft_silent && !vol_active)
+                        ? (now - last_draw_ms >= min_interval)
+                        : (now >= next_fft_ms || now - last_draw_ms >= 20ULL);
+                if (g_vol_dirty || g_ui_dirty || due) {
+                    g_vol_dirty = 0;
+                    g_ui_dirty = 0;
+                    last_draw_ms = now;
+                    next_fft_ms = (next_fft_ms == 0 || now > next_fft_ms + 40ULL)
+                                ? (now + 20ULL) : (next_fft_ms + 20ULL);
 
-                        int any_bar = 0;
-                        for (int i = 0; i < VIS_BANDS; i++) {
-                            float nl = tl[i] < DB_MIN ? DB_MIN : (tl[i] > DB_MAX ? DB_MAX : tl[i]);
-                            float nr = tr[i] < DB_MIN ? DB_MIN : (tr[i] > DB_MAX ? DB_MAX : tr[i]);
+                    int any_bar = 0;
+                    for (int i = 0; i < VIS_BANDS; i++) {
+                        float nl = tl[i] < DB_MIN ? DB_MIN : (tl[i] > DB_MAX ? DB_MAX : tl[i]);
+                        float nr = tr[i] < DB_MIN ? DB_MIN : (tr[i] > DB_MAX ? DB_MAX : tr[i]);
 
-                            disp_l[i] = (nl > disp_l[i]) ? nl : (disp_l[i] * 0.60f + nl * 0.40f);
-                            disp_r[i] = (nr > disp_r[i]) ? nr : (disp_r[i] * 0.60f + nr * 0.40f);
+                        disp_l[i] = (nl > disp_l[i]) ? nl : (disp_l[i] * 0.60f + nl * 0.40f);
+                        disp_r[i] = (nr > disp_r[i]) ? nr : (disp_r[i] * 0.60f + nr * 0.40f);
 
-                            if (disp_l[i] >= peak_l[i]) peak_l[i] = disp_l[i];
-                            else { peak_l[i] -= 0.55f; if (peak_l[i] < disp_l[i]) peak_l[i] = disp_l[i]; }
+                        if (disp_l[i] >= peak_l[i]) peak_l[i] = disp_l[i];
+                        else { peak_l[i] -= 0.55f; if (peak_l[i] < disp_l[i]) peak_l[i] = disp_l[i]; }
 
-                            if (disp_r[i] >= peak_r[i]) peak_r[i] = disp_r[i];
-                            else { peak_r[i] -= 0.55f; if (peak_r[i] < disp_r[i]) peak_r[i] = disp_r[i]; }
+                        if (disp_r[i] >= peak_r[i]) peak_r[i] = disp_r[i];
+                        else { peak_r[i] -= 0.55f; if (peak_r[i] < disp_r[i]) peak_r[i] = disp_r[i]; }
 
-                            if (disp_l[i] > DB_MIN + 0.25f || disp_r[i] > DB_MIN + 0.25f ||
-                                peak_l[i] > DB_MIN + 0.25f || peak_r[i] > DB_MIN + 0.25f) {
-                                any_bar = 1;
-                            }
+                        if (disp_l[i] > DB_MIN + 0.25f || disp_r[i] > DB_MIN + 0.25f ||
+                            peak_l[i] > DB_MIN + 0.25f || peak_r[i] > DB_MIN + 0.25f) {
+                            any_bar = 1;
                         }
-                        fft_silent = (!has_input && !any_bar);
-                        render_spectrum(disp_l, peak_l, disp_r, peak_r);
-                        draw_volume_hud(now);
-                        fb_present(canvas);
                     }
+                    fft_silent = (!has_input && !any_bar);
+                    render_spectrum(disp_l, peak_l, disp_r, peak_r);
+                    draw_volume_hud(now);
+                    fb_present(canvas);
                 }
             }
         }
@@ -1957,7 +2071,8 @@ int main(void) {
     free_font(&f_sys);
     if (tail.fp) fclose(tail.fp);
     if (ptail.fp) fclose(ptail.fp);
-    if (shm) munmap(shm, sizeof(k15_fft_shm_t));
+    if (shm_spot) munmap((void *)shm_spot, sizeof(k15_fft_shm_t));
+    if (shm_usb)  munmap((void *)shm_usb,  sizeof(k15_fft_shm_t));
     if (key_fd >= 0) close(key_fd);
     if (touch_fd >= 0) close(touch_fd);
     if (fb_mem) munmap(fb_mem, (size_t)(1 + fb_nbuf) * NPIX * 4);

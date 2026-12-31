@@ -36,6 +36,7 @@
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
+#include "k15_fft.h"
 #include "k15_lights.h"
 
 #define STATE_PATH   "/tmp/k15-spotify.state"
@@ -56,9 +57,7 @@
 #define PC_CTL_SOCK       "/tmp/k15-pc-ctl.sock"
 #define PC_TCP_PORT       15442
 #define PC_FFT_UDP_PORT   15443
-#define FFT_SHM_PATH      "/dev/shm/k15-fft.bin"
 #define SPEC_ON_FLAG      "/tmp/k15-spec.on"
-#define FFT_MAGIC         0x4B313553u
 #define PC_MAX_COVER      (256 * 1024)
 #define CACHE_MAX_AGE_SEC 1800
 #define CACHE_MAX_BYTES   (1024 * 1024)
@@ -304,7 +303,7 @@ static void enrich_led_color(float r, float g, float b, uint8_t out[3]) {
 static void extract_album_colors(const uint8_t *rgb, int w, int h, uint8_t c1[3], uint8_t c2[3]) {
     enum { BINS = 24 };
     float wsum[BINS] = {0}, rsum[BINS] = {0}, gsum[BINS] = {0}, bsum[BINS] = {0};
-    float all_r = 0, all_g = 0, all_b = 0, all_n = 0;
+    float all_r = 0, all_b = 0, all_n = 0;
 
     int step_y = h > 60 ? (h / 60) : 1;
     int step_x = w > 60 ? (w / 60) : 1;
@@ -312,7 +311,7 @@ static void extract_album_colors(const uint8_t *rgb, int w, int h, uint8_t c1[3]
         for (int x = 0; x < w; x += step_x) {
             const uint8_t *p = rgb + (y * w + x) * 3;
             float r = p[0] / 255.0f, g = p[1] / 255.0f, b = p[2] / 255.0f;
-            all_r += r; all_g += g; all_b += b; all_n += 1.0f;
+            all_r += r; all_b += b; all_n += 1.0f;
 
             float hh, s, v;
             rgb_to_hsv(r, g, b, &hh, &s, &v);
@@ -342,7 +341,6 @@ static void extract_album_colors(const uint8_t *rgb, int w, int h, uint8_t c1[3]
     if (best1 < 0 || wsum[best1] < 1.5f) {
         // Monochrome / grayscale cover: warm or cool soft white
         float mr = all_n > 0 ? all_r / all_n : 0.8f;
-        float mg = all_n > 0 ? all_g / all_n : 0.8f;
         float mb = all_n > 0 ? all_b / all_n : 0.8f;
         if (mr > mb + 0.03f) {
             c1[0] = 255; c1[1] = 215; c1[2] = 175;
@@ -396,19 +394,61 @@ static void extract_album_colors(const uint8_t *rgb, int w, int h, uint8_t c1[3]
     }
 }
 
-static void spawn_govee_sync(const lights_cfg_t *cfg, const uint8_t c1[3], const uint8_t c2[3]) {
+static pid_t g_govee_worker_pid = -1;
+static int g_govee_pending = 0;
+static uint8_t g_govee_pend_c1[3];
+static uint8_t g_govee_pend_c2[3];
+
+static void request_govee_sync(const lights_cfg_t *cfg, const uint8_t c1[3], const uint8_t c2[3]) {
     if (!cfg->govee_enable || cfg->govee_count <= 0) return;
     int any = 0;
     for (int i = 0; i < cfg->govee_count; i++)
         if (cfg->govee[i].enabled) { any = 1; break; }
     if (!any) return;
 
+    // Bump shared generation so any in-flight worker won't apply stale track colors
+    uint32_t gen = govee_gen_bump();
+    if (g_govee_worker_pid > 0 && kill(g_govee_worker_pid, 0) == 0) {
+        // Coalesce rapid track changes into one pending sync once active worker finishes
+        memcpy(g_govee_pend_c1, c1, 3);
+        memcpy(g_govee_pend_c2, c2, 3);
+        g_govee_pending = 1;
+        return;
+    }
+
+    g_govee_pending = 0;
     pid_t pid = fork();
     if (pid == 0) {
-        govee_sync_if_on(cfg, c1, c2);
+        govee_sync_if_on_gen(cfg, c1, c2, gen);
         _exit(0);
+    } else if (pid > 0) {
+        g_govee_worker_pid = pid;
     }
 }
+
+static void pump_govee_sync(const lights_cfg_t *cfg) {
+    if (g_govee_worker_pid > 0 && kill(g_govee_worker_pid, 0) != 0) {
+        g_govee_worker_pid = -1;
+    }
+    if (g_govee_pending && g_govee_worker_pid < 0) {
+        uint8_t c1[3], c2[3];
+        memcpy(c1, g_govee_pend_c1, 3);
+        memcpy(c2, g_govee_pend_c2, 3);
+        g_govee_pending = 0;
+        request_govee_sync(cfg, c1, c2);
+    }
+}
+
+static uint64_t fnv1a_64_bytes(const uint8_t *buf, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= buf[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t g_last_spot_cover_hash = 0;
 
 static int check_image_bounds(const uint8_t *buf, size_t len, int max_dim, int max_pixels) {
     if (!buf || len == 0 || len > 4 * 1024 * 1024) return 0;
@@ -430,7 +470,16 @@ static int transcode_cover_baseline(const char *src, const char *tmp, const char
     if (!raw) { fclose(fp); return -1; }
     size_t got = fread(raw, 1, (size_t)sb.st_size, fp);
     fclose(fp);
-    if ((off_t)got != sb.st_size || !check_image_bounds(raw, got, 2048, 2048 * 2048)) {
+    if ((off_t)got != sb.st_size) { free(raw); return -1; }
+
+    // Skip redundant JPEG re-encode & UBIFS write when identical cover is already on disk
+    uint64_t chash = fnv1a_64_bytes(raw, got);
+    if (chash != 0 && chash == g_last_spot_cover_hash &&
+        g_spot_colors_valid && access(dst, F_OK) == 0) {
+        free(raw);
+        return 0;
+    }
+    if (!check_image_bounds(raw, got, 2048, 2048 * 2048)) {
         free(raw);
         return -1;
     }
@@ -477,7 +526,12 @@ static int transcode_cover_baseline(const char *src, const char *tmp, const char
         unlink(tmp);
         return -1;
     }
-    return rename(tmp, dst);
+    if (rename(tmp, dst) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    g_last_spot_cover_hash = chash;
+    return 0;
 }
 
 static int push_cover(int has_cover) {
@@ -486,6 +540,7 @@ static int push_cover(int has_cover) {
             return mq_send_str("/ui", "aa05000C0001");
         return -1;
     } else {
+        g_last_spot_cover_hash = 0;
         unlink(COVER_DST);
         return mq_send_str("/ui", "aa05000C0000");
     }
@@ -766,31 +821,10 @@ static int pc_send_cmd(const char *cmd) {
     return pc_tx_enqueue(out, (size_t)n);
 }
 
-typedef struct {
-    uint32_t magic;
-    uint32_t seq;
-    uint64_t ts_ms;
-    float left_db;
-    float right_db;
-    float bands_l[64];
-    float bands_r[64];
-} k15_fft_shm_t;
-
 static k15_fft_shm_t *g_fft_shm = NULL;
 
 static void pc_fft_shm_ensure(void) {
-    if (g_fft_shm) return;
-    int fd = open(FFT_SHM_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
-    if (fd < 0) return;
-    if (ftruncate(fd, (off_t)sizeof(k15_fft_shm_t)) != 0) { close(fd); return; }
-    void *m = mmap(NULL, sizeof(k15_fft_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return;
-    g_fft_shm = (k15_fft_shm_t *)m;
-    if (g_fft_shm->magic != FFT_MAGIC) {
-        memset(g_fft_shm, 0, sizeof(k15_fft_shm_t));
-        g_fft_shm->magic = FFT_MAGIC;
-    }
+    if (!g_fft_shm) g_fft_shm = k15_fft_open_writer(FFT_SHM_USB_PATH);
 }
 
 static int pc_open_fft_udp(void) {
@@ -835,11 +869,7 @@ static void pc_drain_fft_udp(int ufd, int input_mode, uint64_t now) {
             if (!isfinite(br[i]) || br[i] < -72.0f) br[i] = -72.0f;
             else if (br[i] > 0.0f) br[i] = 0.0f;
         }
-        memcpy(g_fft_shm->bands_l, bl, sizeof(bl));
-        memcpy(g_fft_shm->bands_r, br, sizeof(br));
-        g_fft_shm->magic = FFT_MAGIC;
-        g_fft_shm->ts_ms = now;
-        g_fft_shm->seq++;
+        k15_fft_publish(g_fft_shm, now, -100.0f, -100.0f, bl, br);
     }
 }
 
@@ -1430,8 +1460,9 @@ int main(void) {
         }
         if (want_govee_refresh && act_c1) {
             lights_write_colors(act_c1, act_c2);
-            spawn_govee_sync(&lcfg, act_c1, act_c2);
+            request_govee_sync(&lcfg, act_c1, act_c2);
         }
+        pump_govee_sync(&lcfg);
 
         // Advance smooth knob LED crossfade (~30 fps, 16 steps = ~480 ms)
         if (led_fade_step > 0 && (now - last_fade_ms) >= 28) {
