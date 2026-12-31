@@ -35,7 +35,7 @@ Tested on FiiO K15 firmware **v159** (Ingenic X2000, Linux `4.4.94`, glibc `2.29
   - Tap anywhere on the stock VU meters to slide open a real-time **32-band stereo L|R split FFT** (`28 Hz – 18 kHz`, `-60..0 dB`) rendered on `/dev/fb0` pages 1–2.
   - Uses FiiO's exact built-in **`SourceHanSans-Regular.ttc`** font (via read-only `mmap`), preserves FiiO's **live native top bar** (live volume, EQ, input, LAN), and automatically follows all **7 FiiO system themes** (both dark and light).
   - Tap inside the FFT to toggle between **Stereo Split Bars** and **Dual Stereo Curves**; swipe any direction (or press Menu) to slide back to the VU meter.
-  - FFT math turns off automatically when closed (zero idle CPU).
+  - FFT math turns off automatically when closed, and throttles down to 2 fps automatically when left open in silence (snapping straight back to 50 fps the moment audio resumes).
 - **Album-Art Ambient Knob LEDs & Govee LAN Room Sync (`k15_lights.h` + `Lights` UI):**
   - Extracts vibrant **Primary + Accent** colors directly from the decoded 240×240 Spotify album cover (zero extra decode overhead) and smoothly crossfades all **6 addressable WS2812 knob LEDs** (`/dev/ws2812_pwm`) in **Combined** (6-LED gradient), **Split** (left/right dual-tone), or **Primary** mode while respecting FiiO's `RGB_LEVEL` brightness.
   - Optionally syncs **Govee LAN-enabled room lights** directly from the K15 over local UDP (zero cloud, PC stays off) — strictly checking each light's live `devStatus` (`onOff == 1`) first so lights that are turned off are never woken up.
@@ -43,7 +43,7 @@ Tested on FiiO K15 firmware **v159** (Ingenic X2000, Linux `4.4.94`, glibc `2.29
 - **Windows PC USB DAC Companion (`pc/k15-pc-sync/` in Rust + PowerShell fallback):**
   - Native **Rust** silent Windows background app (`k15-pc-sync.exe`, ~1 MB binary, **~2.8 MB private RAM**, event-driven WinRT SMTC callbacks, `#![windows_subsystem = "windows"]` with zero console window — plus a zero-compiler PowerShell fallback in `pc/k15-pc-sync.ps1`).
   - Streams the active track's title, artist, album, progress, and square-cropped 240×240 album art over LAN (`TCP 15442`) from **any** Windows media app (Spotify Desktop, YouTube/Chrome, TIDAL, Apple Music, VLC, Foobar2000, etc.) whenever the K15 is on **USB DAC** mode.
-  - Drives the exact same **WS2812 knob LEDs** and **ON-only Govee LAN room lights** in USB mode, adds a pixel-faithful stock-FiiO **USB Now Playing** screen (edge-to-edge 240×240 cover, live FiiO top bar, FiiO vector transport icons, translucent **live Volume HUD**, and `Lights` / `FFT` icons), routes **FiiO IR remote** buttons straight back to Windows playback control, and streams on-demand **50 fps Stereo FFT** over UDP (`15443`) via Windows WASAPI Loopback (0% CPU when closed).
+  - Drives the exact same **WS2812 knob LEDs** and **ON-only Govee LAN room lights** in USB mode, adds a pixel-faithful stock-FiiO **USB Now Playing** screen (edge-to-edge 240×240 cover, live FiiO top bar, FiiO vector transport icons, **tap-to-seek progress bar**, translucent **live Volume HUD**, and `Lights` / `FFT` icons), routes **FiiO IR remote** buttons straight back to Windows playback control, and streams on-demand **50 fps Stereo FFT** over UDP (`15443`) via Windows WASAPI Loopback (0% CPU when closed).
 
 ---
 
@@ -145,7 +145,7 @@ export K15_HOST=192.168.1.50
 | **FFT Screen** | **Tap** anywhere (outside `Lights`) | Toggles Stereo Split Bars ↔ Stereo Dual Curves |
 | **FFT Screen** | Tap **`Lights`** (top-right pill) | Opens the Knob LED & Govee LAN Lights control panel |
 | **FFT / Lights Screen** | **Swipe** (any direction) or press **Menu** | Slides back to the stock VU meter |
-| **USB DAC Screen** | **Double-tap** below top bar (or single-tap VU meter) | Opens the FiiO-styled **USB PC Now Playing** screen (with `Lights` button & PC controls) |
+| **USB DAC Screen** | **Double-tap** below top bar (or single-tap VU meter) | Opens the FiiO-styled **USB PC Now Playing** screen (tap progress bar to seek, plus `Lights`, `FFT`, and transport controls) |
 | **USB DAC Mode (IR Remote)** | Play/Pause, Next, Previous | Controls active Windows PC media playback via SMTC |
 
 ### Optional: Windows PC USB DAC Companion (Auto-Start Silently on Login)

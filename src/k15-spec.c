@@ -161,6 +161,12 @@ static uint64_t last_pc_read_ms = 0;
 static int g_vol_val = -1;
 static uint64_t g_vol_until_ms = 0;
 static int g_vol_dirty = 0;
+static int g_ui_dirty = 1;
+
+// Optimistic seek hold so progress thumb snaps immediately without bouncing before SMTC replies
+static uint64_t g_seek_hold_until_ms = 0;
+static uint64_t g_seek_set_ms = 0;
+static uint32_t g_seek_target_ms = 0;
 
 static uint32_t canvas[SCR_W * SCR_H];
 static uint32_t bg_cache[SCR_W * SCR_H];
@@ -521,8 +527,33 @@ static void send_pc_ctl(const char *cmd) {
 }
 
 static void read_pc_state(uint64_t now) {
+    static time_t last_st_mtime = 0;
+    static off_t last_st_size = -1;
+    static ino_t last_st_ino = 0;
+    static int have_st = 0;
+
     if (now - last_pc_read_ms < 250) return;
     last_pc_read_ms = now;
+
+    struct stat st_sb;
+    if (stat(PC_STATE_PATH, &st_sb) != 0) {
+        if (have_st) {
+            have_st = 0;
+            memset(&g_pc, 0, sizeof(g_pc));
+            strcpy(g_pc.state, "none");
+            g_usb_art_ok = 0;
+        }
+        return;
+    }
+    if (have_st && st_sb.st_mtime == last_st_mtime &&
+        st_sb.st_size == last_st_size && st_sb.st_ino == last_st_ino) {
+        return;
+    }
+    last_st_mtime = st_sb.st_mtime;
+    last_st_size  = st_sb.st_size;
+    last_st_ino   = st_sb.st_ino;
+    have_st = 1;
+
     memset(&g_pc, 0, sizeof(g_pc));
     strcpy(g_pc.state, "none");
     FILE *f = fopen(PC_STATE_PATH, "r");
@@ -545,6 +576,11 @@ static void read_pc_state(uint64_t now) {
             else if (strcmp(k, "cover") == 0) g_pc.cover = atoi(v);
         }
         fclose(f);
+    }
+
+    if (now < g_seek_hold_until_ms && g_pc.at_ms < g_seek_set_ms) {
+        g_pc.position_ms = g_seek_target_ms;
+        g_pc.at_ms = g_seek_set_ms;
     }
 
     if (!g_pc.cover) {
@@ -1257,11 +1293,81 @@ static void render_usb_now_playing(uint64_t now) {
 
 static void close_spec(int animate);
 
+static uint64_t fnv_bytes(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t fnv_str(uint64_t h, const char *s) {
+    return fnv_bytes(h, s, strlen(s) + 1);
+}
+
+static uint64_t hash_usb_ui(uint64_t now, int vol_active) {
+    uint64_t h = 14695981039346656037ULL;
+    int playing = (strcmp(g_pc.state, "playing") == 0);
+    uint32_t pos_ms = g_pc.position_ms;
+    if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
+        uint64_t adv = (uint64_t)pos_ms + (now - g_pc.at_ms);
+        pos_ms = (g_pc.duration_ms > 0 && adv > g_pc.duration_ms) ? g_pc.duration_ms : (uint32_t)adv;
+    }
+    uint32_t pos_sec = pos_ms / 1000u;
+    h = fnv_str(h, g_pc.state);
+    h = fnv_str(h, g_pc.title);
+    h = fnv_str(h, g_pc.artist);
+    h = fnv_str(h, g_pc.album);
+    h = fnv_bytes(h, &g_pc.duration_ms, sizeof(g_pc.duration_ms));
+    h = fnv_bytes(h, &pos_sec, sizeof(pos_sec));
+    h = fnv_bytes(h, &g_usb_art_ok, sizeof(g_usb_art_ok));
+    h = fnv_bytes(h, &g_usb_art_ino, sizeof(g_usb_art_ino));
+    h = fnv_bytes(h, g_ui_c1, sizeof(g_ui_c1));
+    h = fnv_bytes(h, g_ui_c2, sizeof(g_ui_c2));
+    h = fnv_bytes(h, &vol_active, sizeof(vol_active));
+    if (vol_active) h = fnv_bytes(h, &g_vol_val, sizeof(g_vol_val));
+    return h;
+}
+
+static uint64_t hash_lights_ui(int vol_active) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv_bytes(h, &g_lcfg, sizeof(g_lcfg));
+    h = fnv_bytes(h, g_ui_c1, sizeof(g_ui_c1));
+    h = fnv_bytes(h, g_ui_c2, sizeof(g_ui_c2));
+    h = fnv_bytes(h, &lights_scanning, sizeof(lights_scanning));
+    h = fnv_bytes(h, &vol_active, sizeof(vol_active));
+    if (vol_active) h = fnv_bytes(h, &g_vol_val, sizeof(g_vol_val));
+    return h;
+}
+
 static void handle_usb_tap(int x, int y) {
+    // Progress bar tap-to-seek (slider at x=270..556, y=200; generous hitbox y=178..232)
+    if (g_pc.duration_ms > 0 &&
+        (strcmp(g_pc.state, "playing") == 0 || strcmp(g_pc.state, "paused") == 0) &&
+        in_box(x, y, 258, 178, 310, 54)) {
+        int px = x;
+        if (px < 270) px = 270;
+        if (px > 556) px = 556;
+        uint32_t target_ms = (uint32_t)(((double)(px - 270) / 286.0) * (double)g_pc.duration_ms + 0.5);
+        if (target_ms > g_pc.duration_ms) target_ms = g_pc.duration_ms;
+        uint64_t tnow = mono_ms();
+        g_pc.position_ms = target_ms;
+        g_pc.at_ms = tnow;
+        g_seek_target_ms = target_ms;
+        g_seek_set_ms = tnow;
+        g_seek_hold_until_ms = tnow + 1000;
+        char scmd[24];
+        snprintf(scmd, sizeof(scmd), "S%u", target_ms);
+        send_pc_ctl(scmd);
+        g_ui_dirty = 1;
+        return;
+    }
     // Top-left icon (x=696, y=92): Lights panel
     if (in_box(x, y, 636, 48, 114, 88)) {
         lights_return_usb = 1;
         enter_lights_ui();
+        g_ui_dirty = 1;
         return;
     }
     // Top-center icon (x=804, y=92): 50 fps Stereo FFT (via PC WASAPI loopback)
@@ -1269,6 +1375,7 @@ static void handle_usb_tap(int x, int y) {
         usb_mode = 0;
         lights_mode = 0;
         set_spec_flag(1);
+        g_ui_dirty = 1;
         return;
     }
     // Top-right icon (x=912, y=92): Close back to stock USB DAC screen
@@ -1297,6 +1404,7 @@ static void handle_lights_tap(int x, int y) {
     if (in_box(x, y, 16, 42, 240, 48)) {
         lights_mode = 0;
         usb_mode = lights_return_usb;
+        g_ui_dirty = 1;
         return;
     }
     // Header right "Scan"
@@ -1579,6 +1687,10 @@ int main(void) {
     uint64_t last_draw_ms = 0;
     uint64_t last_shm_try = 0;
     uint64_t last_mode_poll = mono_ms();
+    uint64_t last_usb_hash = 0;
+    uint64_t last_lights_hash = 0;
+    int prev_vol_active = 0;
+    int fft_silent = 0;
 
     while (!g_quit) {
         struct pollfd pfds[2];
@@ -1586,7 +1698,12 @@ int main(void) {
         if (key_fd >= 0)   { key_i = n;   pfds[n].fd = key_fd;   pfds[n].events = POLLIN; n++; }
         if (touch_fd >= 0) { touch_i = n; pfds[n].fd = touch_fd; pfds[n].events = POLLIN; n++; }
 
-        poll(pfds, (nfds_t)n, spec_visible ? 16 : 60);
+        int poll_ms = 200; // Closed: touch/key wake poll() with 0 ms latency
+        if (spec_visible) {
+            if (lights_mode || usb_mode) poll_ms = prev_vol_active ? 30 : 120;
+            else                         poll_ms = (fft_silent && !prev_vol_active) ? 80 : 16;
+        }
+        poll(pfds, (nfds_t)n, poll_ms);
         uint64_t now = mono_ms();
 
         int prev_mode = cur_input_mode;
@@ -1691,6 +1808,8 @@ int main(void) {
                                     }
                                     animate_slide(1, open_swipe_dir);
                                     last_draw_ms = mono_ms();
+                                    fft_silent = 0;
+                                    g_ui_dirty = 1;
                                 }
                             }
                         } else {
@@ -1708,11 +1827,16 @@ int main(void) {
                                     render_usb_now_playing(now);
                                     draw_volume_hud(now);
                                     fb_present(canvas);
+                                    last_draw_ms = now;
+                                    g_ui_dirty = 0;
                                 } else if (in_box(start_x, start_y, 868, 42, 146, 50)) {
                                     lights_return_usb = 0;
                                     enter_lights_ui();
+                                    last_draw_ms = now;
+                                    g_ui_dirty = 0;
                                 } else {
                                     curve_mode ^= 1;
+                                    g_ui_dirty = 1;
                                 }
                             } else if (ady >= 36 || adx >= 48) {
                                 open_swipe_dir = (eff_dy > 0) ? -1 : +1;
@@ -1727,9 +1851,17 @@ int main(void) {
         if (spec_visible) {
             refresh_ui_colors(now);
             int vol_active = (g_vol_val >= 0 && now < g_vol_until_ms);
+            if (vol_active != prev_vol_active) {
+                prev_vol_active = vol_active;
+                g_ui_dirty = 1;
+            }
             if (lights_mode) {
-                if (g_vol_dirty || now - last_draw_ms >= (vol_active ? 30 : 800)) {
+                uint64_t lh = hash_lights_ui(vol_active);
+                if (g_vol_dirty || g_ui_dirty || lh != last_lights_hash ||
+                    now - last_draw_ms >= 2000) {
                     g_vol_dirty = 0;
+                    g_ui_dirty = 0;
+                    last_lights_hash = lh;
                     last_draw_ms = now;
                     render_lights_ui();
                     draw_volume_hud(now);
@@ -1737,8 +1869,12 @@ int main(void) {
                 }
             } else if (usb_mode) {
                 read_pc_state(now);
-                if (g_vol_dirty || now - last_draw_ms >= (vol_active ? 30 : 650)) {
+                uint64_t uh = hash_usb_ui(now, vol_active);
+                if (g_vol_dirty || g_ui_dirty || uh != last_usb_hash ||
+                    now - last_draw_ms >= 2000) {
                     g_vol_dirty = 0;
+                    g_ui_dirty = 0;
+                    last_usb_hash = uh;
                     last_draw_ms = now;
                     render_usb_now_playing(now);
                     draw_volume_hud(now);
@@ -1750,34 +1886,57 @@ int main(void) {
                     if (shm) { munmap(shm, sizeof(k15_fft_shm_t)); shm = NULL; }
                     shm = map_fft_shm();
                 }
-                if (g_vol_dirty || now - last_draw_ms >= 20) {
-                    g_vol_dirty = 0;
-                    last_draw_ms = now;
-                    int fresh = (shm && shm->magic == FFT_MAGIC && (now - shm->ts_ms) < 400);
-                    float tl[VIS_BANDS], tr[VIS_BANDS];
-                    if (fresh) {
-                        sample_bands(shm->bands_l, tl);
-                        sample_bands(shm->bands_r, tr);
-                    } else {
-                        for (int i = 0; i < VIS_BANDS; i++) tl[i] = tr[i] = DB_MIN;
-                    }
 
+                int fresh = (shm && shm->magic == FFT_MAGIC && (now - shm->ts_ms) < 400);
+                float tl[VIS_BANDS], tr[VIS_BANDS];
+                int has_input = 0;
+                if (fresh) {
+                    sample_bands(shm->bands_l, tl);
+                    sample_bands(shm->bands_r, tr);
                     for (int i = 0; i < VIS_BANDS; i++) {
-                        float nl = tl[i] < DB_MIN ? DB_MIN : (tl[i] > DB_MAX ? DB_MAX : tl[i]);
-                        float nr = tr[i] < DB_MIN ? DB_MIN : (tr[i] > DB_MAX ? DB_MAX : tr[i]);
-
-                        disp_l[i] = (nl > disp_l[i]) ? nl : (disp_l[i] * 0.60f + nl * 0.40f);
-                        disp_r[i] = (nr > disp_r[i]) ? nr : (disp_r[i] * 0.60f + nr * 0.40f);
-
-                        if (disp_l[i] >= peak_l[i]) peak_l[i] = disp_l[i];
-                        else { peak_l[i] -= 0.55f; if (peak_l[i] < disp_l[i]) peak_l[i] = disp_l[i]; }
-
-                        if (disp_r[i] >= peak_r[i]) peak_r[i] = disp_r[i];
-                        else { peak_r[i] -= 0.55f; if (peak_r[i] < disp_r[i]) peak_r[i] = disp_r[i]; }
+                        if (tl[i] > DB_MIN + 0.25f || tr[i] > DB_MIN + 0.25f) {
+                            has_input = 1;
+                            break;
+                        }
                     }
-                    render_spectrum(disp_l, peak_l, disp_r, peak_r);
-                    draw_volume_hud(now);
-                    fb_present(canvas);
+                } else {
+                    for (int i = 0; i < VIS_BANDS; i++) tl[i] = tr[i] = DB_MIN;
+                }
+
+                if (has_input) fft_silent = 0;
+                uint64_t min_interval = (fft_silent && !vol_active) ? 500ULL : 20ULL;
+                if (g_vol_dirty || g_ui_dirty || has_input || (now - last_draw_ms >= min_interval)) {
+                    if (!has_input && !g_vol_dirty && !g_ui_dirty && (now - last_draw_ms < min_interval)) {
+                        /* throttled */
+                    } else if (now - last_draw_ms >= 20 || g_vol_dirty || g_ui_dirty) {
+                        g_vol_dirty = 0;
+                        g_ui_dirty = 0;
+                        last_draw_ms = now;
+
+                        int any_bar = 0;
+                        for (int i = 0; i < VIS_BANDS; i++) {
+                            float nl = tl[i] < DB_MIN ? DB_MIN : (tl[i] > DB_MAX ? DB_MAX : tl[i]);
+                            float nr = tr[i] < DB_MIN ? DB_MIN : (tr[i] > DB_MAX ? DB_MAX : tr[i]);
+
+                            disp_l[i] = (nl > disp_l[i]) ? nl : (disp_l[i] * 0.60f + nl * 0.40f);
+                            disp_r[i] = (nr > disp_r[i]) ? nr : (disp_r[i] * 0.60f + nr * 0.40f);
+
+                            if (disp_l[i] >= peak_l[i]) peak_l[i] = disp_l[i];
+                            else { peak_l[i] -= 0.55f; if (peak_l[i] < disp_l[i]) peak_l[i] = disp_l[i]; }
+
+                            if (disp_r[i] >= peak_r[i]) peak_r[i] = disp_r[i];
+                            else { peak_r[i] -= 0.55f; if (peak_r[i] < disp_r[i]) peak_r[i] = disp_r[i]; }
+
+                            if (disp_l[i] > DB_MIN + 0.25f || disp_r[i] > DB_MIN + 0.25f ||
+                                peak_l[i] > DB_MIN + 0.25f || peak_r[i] > DB_MIN + 0.25f) {
+                                any_bar = 1;
+                            }
+                        }
+                        fft_silent = (!has_input && !any_bar);
+                        render_spectrum(disp_l, peak_l, disp_r, peak_r);
+                        draw_volume_hud(now);
+                        fb_present(canvas);
+                    }
                 }
             }
         }

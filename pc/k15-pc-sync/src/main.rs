@@ -469,7 +469,17 @@ fn send_line(w: &mut TcpStream, line: &str) -> std::io::Result<()> {
 
 fn handle_cmd(mgr: &SmtcManager, cmd: &str) {
     if let Some(sess) = best_session(mgr) {
-        match cmd.trim() {
+        let c = cmd.trim();
+        if let Some(ms_str) = c.strip_prefix('S') {
+            if let Ok(ms) = ms_str.parse::<i64>() {
+                let ticks = ms.max(0).saturating_mul(10_000);
+                let _ = sess
+                    .TryChangePlaybackPositionAsync(ticks)
+                    .and_then(|op| op.get());
+            }
+            return;
+        }
+        match c {
             "p" => {
                 let _ = sess.TryTogglePlayPauseAsync().and_then(|op| op.get());
             }
@@ -671,9 +681,13 @@ fn main() {
                     let meta_key = format!("{}|{}", dur_ms, track_key);
 
                     let mut pos_jumped = false;
-                    if last_pos_ms >= 0 && st_str == "playing" {
-                        let expected = last_pos_ms + last_pos_at.elapsed().as_millis() as i64;
-                        if (pos_ms - expected).abs() > 2500 {
+                    if last_pos_ms >= 0 {
+                        if st_str == "playing" {
+                            let expected = last_pos_ms + last_pos_at.elapsed().as_millis() as i64;
+                            if (pos_ms - expected).abs() > 2500 {
+                                pos_jumped = true;
+                            }
+                        } else if (pos_ms - last_pos_ms).abs() > 500 {
                             pos_jumped = true;
                         }
                     }

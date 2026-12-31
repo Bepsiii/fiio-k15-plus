@@ -48,7 +48,7 @@ fi
 
 /sbin/devmem 0x10010244 32 0x10000000 >/dev/null 2>&1
 if [ -x "$VUMETER" ]; then
-    exec "$VUMETER" /usr/bin/aplay -q -D hw:0,4 -f S24_3LE -r 44100 -c 2 -t raw -B 250000 -F 50000 -
+    exec nice -n -5 "$VUMETER" /usr/bin/aplay -q -D hw:0,4 -f S24_3LE -r 44100 -c 2 -t raw -B 400000 -F 50000 -
 else
-    exec /usr/bin/aplay -q -D hw:0,4 -f S24_3LE -r 44100 -c 2 -t raw -B 250000 -F 50000 -
+    exec nice -n -5 /usr/bin/aplay -q -D hw:0,4 -f S24_3LE -r 44100 -c 2 -t raw -B 400000 -F 50000 -
 fi

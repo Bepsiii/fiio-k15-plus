@@ -125,7 +125,16 @@ function Handle-IncomingCmd($mgr, [string]$cmd) {
     $sess = Get-BestSession $mgr
     if ($null -eq $sess) { return }
     try {
-        switch ($cmd.Trim()) {
+        $c = $cmd.Trim()
+        if ($c.StartsWith('S')) {
+            [int64]$ms = 0
+            if ([int64]::TryParse($c.Substring(1), [ref]$ms)) {
+                if ($ms -lt 0) { $ms = 0 }
+                [void](Await-WinRT ($sess.TryChangePlaybackPositionAsync($ms * 10000)) $boolType)
+            }
+            return
+        }
+        switch ($c) {
             'p' { [void](Await-WinRT ($sess.TryTogglePlayPauseAsync()) $boolType) }
             'n' { [void](Await-WinRT ($sess.TrySkipNextAsync()) $boolType) }
             'b' { [void](Await-WinRT ($sess.TrySkipPreviousAsync()) $boolType) }

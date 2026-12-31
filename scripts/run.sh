@@ -31,7 +31,7 @@ setsid /bin/sh -c '
         rm -rf /tmp/k15-spotify-tmp
         mkdir -p /tmp/k15-spotify-tmp /tmp/k15-spotify-offline
         [ -f "'"$LOG"'" ] && [ "$(wc -c < "'"$LOG"'")" -gt 65536 ] && tail -n 100 "'"$LOG"'" > "'"$LOG"'.tmp" && mv -f "'"$LOG"'.tmp" "'"$LOG"'"
-        "'"$SPOTDIR"'/librespot" \
+        nice -n -5 "'"$SPOTDIR"'/librespot" \
             -q \
             -n "FiiO K15" \
             -b 320 \
@@ -62,7 +62,7 @@ if [ -x "$SPOTDIR/k15-spotbridge" ]; then
     setsid /bin/sh -c '
         trap "" HUP
         while :; do
-            "'"$SPOTDIR"'/k15-spotbridge" >> "'"$BRLOG"'" 2>&1
+            nice -n 2 "'"$SPOTDIR"'/k15-spotbridge" >> "'"$BRLOG"'" 2>&1
             sleep 2
         done
     ' </dev/null >/dev/null 2>&1 &
@@ -74,7 +74,7 @@ if [ -x "$SPOTDIR/k15-spec" ]; then
     setsid /bin/sh -c '
         trap "" HUP
         while :; do
-            "'"$SPOTDIR"'/k15-spec" >> "'"$SPECLOG"'" 2>&1
+            nice -n 10 "'"$SPOTDIR"'/k15-spec" >> "'"$SPECLOG"'" 2>&1
             sleep 2
         done
     ' </dev/null >/dev/null 2>&1 &
