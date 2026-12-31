@@ -18,6 +18,47 @@
 
 Tested on FiiO K15 firmware **v159** (Ingenic X2000, Linux `4.4.94`, glibc `2.29`).
 
+## Screenshots
+
+The K15+ v1.4.1 renderer produced these 1020 × 240 previews with sample data. On the K15, FiiO’s live status bar fills the space at the top.
+
+**USB Now Playing** · Drag the progress bar to seek. Tap the third row to switch between album, source and audio format.
+
+![USB playback controls with track details, Windows mix rate and seek bar](docs/screenshots/usb-now-playing.png)
+
+**Simple mode** · Tap the cover to show synced lyrics. Tap the lyrics to bring the controls back.
+
+![Simple mode with the current line wrapped above the next line and track details on the left](docs/screenshots/simple-lyrics.png)
+
+**Stereo spectrum** · Tap the graph to switch between bars and curves.
+
+![Paired left and right channel bars on a frequency scale from bass to treble](docs/screenshots/fft-bars.png)
+
+**Lights** · Choose a knob lighting style and set a colour role for each Govee light. Sync only updates lights that are already on.
+
+![Gradient knob lighting selected beside two Govee lights with their power states and colour roles](docs/screenshots/lights.png)
+
+<details>
+<summary>More views — spectrum curves, volume overlays and the multi-light layout</summary>
+
+**Spectrum curves**
+
+![Spectrum in curves mode with matching left and right sample signals](docs/screenshots/fft-curves.png)
+
+**Volume in Simple mode**
+
+![Volume overlay on the left with both lyric lines still visible on the right](docs/screenshots/simple-volume.png)
+
+**Lights with multiple devices**
+
+![First of two pages showing four Govee lights with different colour roles](docs/screenshots/lights-page.png)
+
+**Volume in Lights**
+
+![Compact volume indicator in the Lights header above the lighting controls](docs/screenshots/lights-volume.png)
+
+</details>
+
 ## Features
 
 - **Zero Firmware Modification & Fully Reversible:** K15+ runs entirely in userspace without flashing firmware, modifying the root filesystem, or replacing FiiO's `mq_ui`/`mq_player` binaries. Application files and persistent configuration reside in `/usr/data/spotify/`, with ephemeral runtime files in `/tmp` and `/dev/shm`. Native Spotify album artwork uses FiiO's existing `/usr/data/fiio/cover.jpg` location (as required by stock `mq_ui`). Rebooting stops K15+ immediately; deleting `/usr/data/spotify/` removes it cleanly.
@@ -117,13 +158,13 @@ Set `K15_HOST` to your K15's IP address (*Settings → Network* on the K15), the
 
 **Windows (PowerShell):**
 ```powershell
-$env:K15_HOST = "192.168.1.50"
+$env:K15_HOST = "YOUR_K15_IP"
 powershell -ExecutionPolicy Bypass -File .\deploy.ps1 install
 ```
 
 **Linux / macOS:**
 ```bash
-export K15_HOST=192.168.1.50
+export K15_HOST=YOUR_K15_IP
 ./deploy.sh install
 ```
 
@@ -164,7 +205,7 @@ To sync your PC's currently playing track, album art, knob LEDs, Govee lights, 5
 
 ```powershell
 # Build (if Rust/Cargo is present), install & launch silent Windows Scheduled Task:
-powershell -ExecutionPolicy Bypass -File .\pc\install-autostart.ps1 -K15Host 192.168.1.50
+powershell -ExecutionPolicy Bypass -File .\pc\install-autostart.ps1 -K15Host YOUR_K15_IP
 
 # Remove autostart and stop helper:
 powershell -ExecutionPolicy Bypass -File .\pc\uninstall-autostart.ps1
