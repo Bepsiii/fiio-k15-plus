@@ -8,6 +8,7 @@
 //                               when Spotify Connect is active (state=playing|paused).
 
 #define _GNU_SOURCE
+#include "k15_version.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -142,6 +143,10 @@ static int cmd_ir_daemon(const char *sock_path, const char *state_path,
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V"))) {
+        printf("k15-spotctl %s\n", K15_PLUS_VERSION);
+        return 0;
+    }
     if (argc < 2) {
         fprintf(stderr, "usage: %s mq|send|ir-dump|ir-daemon ...\n", argv[0]);
         return 2;

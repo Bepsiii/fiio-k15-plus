@@ -434,6 +434,7 @@ static void request_govee_sync(const lights_cfg_t *cfg, const uint8_t c1[3], con
     if (pid == 0) {
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
+        for (int fd = 3; fd < 64; fd++) close(fd);
         govee_sync_if_on_gen(cfg, c1, c2, gen);
         _exit(0);
     } else if (pid > 0) {
@@ -552,15 +553,23 @@ static int transcode_cover_baseline(const char *src, const char *tmp, const char
     return 0;
 }
 
+static int own_stock_cover(void) {
+    struct stat sb;
+    return g_last_dst_size >= 0 && !stat(COVER_DST, &sb) &&
+           sb.st_ino == g_last_dst_ino && sb.st_size == g_last_dst_size &&
+           sb.st_mtime == g_last_dst_mtime;
+}
+
 static int push_cover(int has_cover) {
     if (has_cover) {
         if (transcode_cover_baseline(COVER_SRC, COVER_TMP, COVER_DST) == 0)
-            return mq_send_str("/ui", "aa05000C0001");
+            return mq_send_str("/ui", "aa05000C0001") == 0 ? 0 : 1;
         return -1;
     } else {
+        if (own_stock_cover()) unlink(COVER_DST);
         g_last_spot_cover_hash = 0;
         g_last_dst_size = -1;
-        unlink(COVER_DST);
+        g_spot_colors_valid = 0;
         return mq_send_str("/ui", "aa05000C0000");
     }
 }
@@ -768,7 +777,6 @@ static void pc_clear_state(void) {
     g_pc_source[0] = '\0';
     g_pc_format[0] = '\0';
     unlink(PC_COVER_PATH);
-    cancel_govee_sync();
     if (g_pc_colors_valid) {
         g_pc_colors_valid = 0;
         g_pc_colors_dirty = 1;
@@ -960,10 +968,18 @@ static void pc_handle_line(char *line, uint64_t now) {
         char *f1 = strchr(p, '|'); if (!f1) return; *f1++ = '\0';
         char *f2 = strchr(f1, '|'); if (!f2) return; *f2++ = '\0';
         char *f3 = strchr(f2, '|'); if (!f3) return; *f3++ = '\0';
-        unsigned long rm = strtoul(p, NULL, 10);
-        if (rm < 250 || rm > 4000) rm = 1000;
-        g_pc_rate_milli = (uint32_t)rm;
-        g_pc_can_seek = atoi(f1) ? 1 : 0;
+        uint32_t rate;
+        int seek;
+        if (!k15_parse_info(p, f1, &rate, &seek) || strchr(f3, '|')) return;
+        if (g_pc_rate_milli != rate && !strcmp(g_pc_st.state, "playing") &&
+            g_pc_st.at_ms && now > g_pc_st.at_ms) {
+            uint64_t pos = g_pc_st.position_ms + (now - g_pc_st.at_ms) * g_pc_rate_milli / 1000;
+            if (g_pc_st.duration_ms && pos > g_pc_st.duration_ms) pos = g_pc_st.duration_ms;
+            g_pc_st.position_ms = (uint32_t)pos;
+            g_pc_st.at_ms = now;
+        }
+        g_pc_rate_milli = rate;
+        g_pc_can_seek = seek;
         k15_utf8_copy_trunc(g_pc_source, sizeof(g_pc_source), f2);
         k15_utf8_copy_trunc(g_pc_format, sizeof(g_pc_format), f3);
         pc_write_state_file();
@@ -974,7 +990,6 @@ static void pc_handle_line(char *line, uint64_t now) {
         if (n == 0) {
             g_pc_st.cover = 0;
             unlink(PC_COVER_PATH);
-            cancel_govee_sync();
             if (g_pc_colors_valid) {
                 g_pc_colors_valid = 0;
                 g_pc_colors_dirty = 1;
@@ -1092,6 +1107,7 @@ int main(int argc, char **argv) {
     int pc_ctl_fd = pc_open_ctl_sock();
     int pc_fft_fd = pc_open_fft_udp();
     pc_clear_state();
+    cancel_govee_sync();
     int pc_fft_sent = 0;
 
     log_tail_t tail = {0};
@@ -1258,7 +1274,7 @@ int main(int argc, char **argv) {
                 last_ir_code = sc;
                 last_ir_ms = now;
                 if (input_mode == 1 && g_pc_fd >= 0) pc_send_cmd(cmd);
-                else if (active) send_spot_cmd(cmd);
+                else if (input_mode == 7 && active) send_spot_cmd(cmd);
             }
         }
 
@@ -1279,6 +1295,7 @@ int main(int argc, char **argv) {
             if (input_mode == 1) {
                 want_led_refresh = 1;
                 if (pc_active) want_govee_refresh = 1;
+                else cancel_govee_sync();
             }
         }
         if (now - last_input_poll >= 1000) {
@@ -1333,11 +1350,19 @@ int main(int argc, char **argv) {
             active = (strcmp(st.state, "playing") == 0 || strcmp(st.state, "paused") == 0);
 
             if (strcmp(st.state, "playing") == 0 && strcmp(prev_st.state, "playing") != 0) {
+                int before = input_mode;
                 query_sysconfig(&input_mode, &rgb_level, 1);
+                if (before != input_mode) {
+                    want_led_refresh = want_govee_refresh = 1;
+                    cancel_govee_sync();
+                }
                 if (g_spot_colors_valid) want_led_refresh = 1;
             }
 
             if (active) {
+                if (input_mode == 7 && clear_due_ms && g_spot_colors_valid &&
+                    st.cover && st.track[0] && !strcmp(last_cover_track, st.track))
+                    want_govee_refresh = 1;
                 clear_due_ms = 0;
                 int has_meta = (st.title[0] != '\0');
                 int meta_diff_prev = (strcmp(st.track, prev_st.track) != 0 ||
@@ -1378,6 +1403,11 @@ int main(int argc, char **argv) {
                     last_ui_push_ms = now;
                 }
             } else {
+                if (!strcmp(prev_st.state, "playing") || !strcmp(prev_st.state, "paused")) {
+                    if (input_mode == 7) cancel_govee_sync();
+                    // Keep the cached colours until the debounced cover clear.
+                    // A short gap can resume the same track without a new JPEG.
+                }
                 // Grace period of 1500 ms before clearing UI (avoids transition flicker)
                 meta_due_ms = 0;
                 cover_due_ms = 0;
@@ -1449,13 +1479,17 @@ int main(int argc, char **argv) {
                         cover_fail_size = csb.st_size;
                         cover_fail_count = 0;
                     }
-                    if (push_cover(1) == 0) {
+                    int cover_result = push_cover(1);
+                    if (cover_result == 0) {
                         cover_due_ms = 0;
                         cover_fail_count = 0;
                         last_cover_mtime = csb.st_mtime;
                         strncpy(last_cover_track, st.track, sizeof(last_cover_track) - 1);
                         last_cover_track[sizeof(last_cover_track) - 1] = '\0';
                         last_ui_push_ms = now;
+                    } else if (cover_result > 0) {
+                        // The JPEG was published. Retry notification without rejecting its source.
+                        cover_due_ms = now + 1000;
                     } else if (++cover_fail_count <= 2) {
                         cover_due_ms = now + 350;
                     } else {
@@ -1556,6 +1590,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    cancel_govee_sync();
     if (tail.fp) fclose(tail.fp);
     if (ir_fd >= 0) close(ir_fd);
     if (g_pc_fd >= 0) close(g_pc_fd);

@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "k15_common.h"
+#include "k15_govee.h"
 #ifndef _WIN32
 #include "k15_fft.h"
 #include "k15_lights.h"
@@ -79,15 +80,18 @@ static void test_utf8_decoding_and_trunc(void) {
 }
 
 static void test_govee_json(void) {
-    const char *scan = "{\"msg\":{\"cmd\":\"scan\",\"data\":{\"ip\":\"10.0.0.5\",\"device\":\"AA:BB:CC:DD:EE:FF\",\"sku\":\"H0000\"}}}";
-    char ip[24], id[32], sku[24];
-    CHECK(k15_json_extract_str(scan, "ip", ip, sizeof(ip)) == 0 && strcmp(ip, "10.0.0.5") == 0);
-    CHECK(k15_json_extract_str(scan, "device", id, sizeof(id)) == 0 && strcmp(id, "AA:BB:CC:DD:EE:FF") == 0);
-    CHECK(k15_json_extract_str(scan, "sku", sku, sizeof(sku)) == 0 && strcmp(sku, "H0000") == 0);
-
-    int onoff = -1;
-    CHECK(k15_json_extract_int("{\"msg\":{\"cmd\":\"devStatus\",\"data\":{\"onOff\":0}}}", "onOff", &onoff) == 0 && onoff == 0);
-    CHECK(k15_json_extract_int("{\"msg\":{\"cmd\":\"devStatus\",\"data\":{\"onOff\":1}}}", "onOff", &onoff) == 0 && onoff == 1);
+    char id[24];
+    CHECK(k15_json_extract_str("{\"device\":\"unit-a\"}", "device", id, sizeof(id)) == 0);
+    CHECK(!strcmp(id, "unit-a"));
+    CHECK(k15_json_extract_str("{\"device\":\"unfinished", "device", id, sizeof(id)) < 0);
+    CHECK(k15_json_extract_str("{\"device\":\"toolong\"}", "device", id, 4) < 0);
+    CHECK(govee_power("{\"msg\":{\"cmd\":\"devStatus\",\"data\":{\"onOff\":0}}}") == 0);
+    CHECK(govee_power("{\"msg\":{\"data\":{\"onOff\":1,\"color\":{\"r\":4}}, \"cmd\":\"devStatus\"}}\n") == 1);
+    CHECK(govee_power("{\"msg\":{\"cmd\":\"scan\",\"data\":{\"onOff\":1}}}") < 0);
+    CHECK(govee_power("{\"msg\":{\"cmd\":\"devStatus\",\"data\":{\"onOff\":10}}}") < 0);
+    CHECK(govee_power("{\"msg\":{\"cmd\":\"devStatus\",\"data\":{\"onOff\":1}}") < 0);
+    CHECK(govee_power("{\"msg\":{\"cmd\":\"devStatus\",\"data\":{\"onOff\":1,\"onOff\":0}}}") < 0);
+    CHECK(govee_power("{\"msg\":{\"cmd\":\"devStatus\",\"data\":{\"onOff\":1.5}}}") < 0);
 }
 
 #ifndef _WIN32
@@ -115,6 +119,8 @@ static void test_real_seqlock_fft(void) {
     CHECK(k15_fft_read_snapshot(&shm, &snap) == 0);
 }
 
+#endif
+
 static void test_real_govee_id_matching(void) {
     lights_cfg_t cfg;
     lights_cfg_defaults(&cfg);
@@ -132,7 +138,57 @@ static void test_real_govee_id_matching(void) {
     // Legacy entry lacking ID at 10.0.0.20 -> safely migrates on IP match
     CHECK(govee_find_match_idx(&cfg, "ID-C", "10.0.0.20") == 1);
 }
-#endif
+
+static void test_lamp_policy(void) {
+    lights_cfg_t cfg;
+    lights_cfg_defaults(&cfg);
+    cfg.govee_count = 1;
+    cfg.govee[0] = (govee_dev_t){.id="a", .ip="first", .role=GOVEE_ROLE_ACCENT, .alias="Desk", .enabled=1};
+    govee_dev_t seen[] = {{.id="b", .ip="first"}, {.id="a", .ip="second"}};
+    CHECK(govee_reconcile(&cfg, seen, 1));
+    CHECK(!govee_resolved(&cfg.govee[0]) && !cfg.govee[1].enabled);
+    CHECK(govee_reconcile(&cfg, seen, 2));
+    strcpy(seen[0].ip, "second");
+    strcpy(seen[1].ip, "first");
+    CHECK(govee_reconcile(&cfg, seen, 2));
+    CHECK(!strcmp(cfg.govee[0].alias, "Desk") && cfg.govee[0].role == GOVEE_ROLE_ACCENT);
+    CHECK(!strcmp(cfg.govee[0].ip, "first") && !strcmp(cfg.govee[1].ip, "second"));
+    govee_dev_t q = cfg.govee[0];
+    CHECK(!govee_send_allowed(&cfg, &q));
+    q.power_on = 0;
+    CHECK(!govee_send_allowed(&cfg, &q));
+    q.power_on = 1;
+    CHECK(govee_send_allowed(&cfg, &q));
+    cfg.govee[0].enabled = 0;
+    CHECK(!govee_send_allowed(&cfg, &q));
+    cfg.govee[0].enabled = 1;
+    strcpy(cfg.govee[1].ip, q.ip);
+    CHECK(!govee_send_allowed(&cfg, &q));
+}
+
+static void test_usb_policy(void) {
+    uint32_t rate = 0;
+    int seek = 0;
+    CHECK(k15_parse_info("1250", "1", &rate, &seek) && rate == 1250 && seek);
+    CHECK(!k15_parse_info("1250x", "1", &rate, &seek));
+    CHECK(!k15_parse_info("1000", "2", &rate, &seek));
+    CHECK(!k15_parse_info("4001", "1", &rate, &seek));
+    k15_usb_auto_t a = {0};
+    CHECK(!k15_auto_open(&a, "playing", 1, 0, 1, 10));
+    CHECK(k15_auto_open(&a, "playing", 1, 0, 0, 20));
+    a.dismissed = 1;
+    CHECK(!k15_auto_open(&a, "paused", 1, 0, 0, 200));
+    CHECK(!k15_auto_open(&a, "playing", 1, 0, 0, 300));
+    CHECK(!k15_auto_open(&a, "none", 0, 0, 0, 400));
+    CHECK(!k15_auto_open(&a, "playing", 1, 0, 0, 600));
+    CHECK(!k15_auto_open(&a, "stopped", 0, 0, 0, 700));
+    CHECK(!k15_auto_open(&a, "stopped", 0, 0, 0, 2200));
+    CHECK(k15_auto_open(&a, "playing", 1, 0, 0, 2400));
+    CHECK(k15_usb_row_hit(900, 180, 700));
+    CHECK(!k15_usb_row_hit(900, 180, 336));
+    for (int y = 0; y < 240; ++y)
+        CHECK(!(k15_usb_row_hit(300, y, 700) && k15_usb_seek_hit(300, y, 712)));
+}
 
 int main(void) {
     test_s24le();
@@ -141,8 +197,10 @@ int main(void) {
     test_govee_json();
 #ifndef _WIN32
     test_real_seqlock_fft();
-    test_real_govee_id_matching();
 #endif
+    test_real_govee_id_matching();
+    test_lamp_policy();
+    test_usb_policy();
     printf("All K15+ C regression tests passed (testing real production headers)!\n");
     return 0;
 }

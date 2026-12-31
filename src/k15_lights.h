@@ -32,44 +32,7 @@
 #define PWM_EN_PATH       "/sys/devices/platform/ahb2/134c0000.pwm/enable"
 #define WS2812_IOCTL_SET  0x8004ef03u
 
-#define KNOB_MODE_COMBINED 0  // Smooth 6-LED gradient: Primary -> Accent across both knobs
-#define KNOB_MODE_SPLIT    1  // Knob 1 (0..2) = Primary, Knob 2 (3..5) = Accent
-#define KNOB_MODE_PRIMARY  2  // All 6 LEDs = Primary
-
-#define GOVEE_ROLE_AUTO    0  // Alternates Primary/Accent (or Primary in Solid knob mode)
-#define GOVEE_ROLE_PRIMARY 1  // Always receives album Primary color
-#define GOVEE_ROLE_ACCENT  2  // Always receives album Accent color
-#define GOVEE_ROLE_BLEND   3  // Always receives 50/50 midpoint blend of Primary & Accent
-
-#define MAX_GOVEE_DEVS     8
-
-typedef struct {
-    char ip[24];
-    char sku[24];
-    char id[32];    // Stable Govee LAN hardware device ID (survives DHCP IP changes)
-    char alias[24]; // Optional local friendly name in lights.conf (shown in UI if non-empty)
-    int role;       // GOVEE_ROLE_AUTO / PRIMARY / ACCENT / BLEND
-    int enabled;    // 1 = synced with song art, 0 = ignored
-    int power_on;   // runtime only: 1 = ON, 0 = OFF, -1 = unknown
-} govee_dev_t;
-
-typedef struct {
-    int knob_enable;
-    int knob_mode;
-    int govee_enable;
-    int fft_curve;
-    int auto_usb;      // 0 = manual double-tap, 1 = auto-open USB Now Playing on playback
-    int ambient_bg;    // 0 = stock solid grey, 1 = subtle blurred artwork ambient backdrop
-    int govee_count;
-    govee_dev_t govee[MAX_GOVEE_DEVS];
-} lights_cfg_t;
-
-static inline void lights_cfg_defaults(lights_cfg_t *cfg) {
-    memset(cfg, 0, sizeof(*cfg));
-    cfg->knob_enable = 1;
-    cfg->knob_mode = KNOB_MODE_COMBINED;
-    cfg->govee_enable = 1;
-}
+#include "k15_govee.h"
 
 static inline int lights_load_cfg(lights_cfg_t *cfg) {
     lights_cfg_defaults(cfg);
@@ -106,6 +69,8 @@ static inline int lights_load_cfg(lights_cfg_t *cfg) {
                 cur = bar + 1;
             }
             if (nf < 2 || f[0][0] == '\0') continue;
+            if (strlen(f[0]) >= sizeof(cfg->govee[0].ip) ||
+                (nf >= 4 && strlen(f[3]) >= sizeof(cfg->govee[0].id))) continue;
             govee_dev_t *g = &cfg->govee[cfg->govee_count++];
             memset(g, 0, sizeof(*g));
             strncpy(g->ip, f[0], sizeof(g->ip) - 1);
@@ -116,7 +81,7 @@ static inline int lights_load_cfg(lights_cfg_t *cfg) {
                 int r = atoi(f[4]);
                 g->role = (r >= 0 && r <= 3) ? r : GOVEE_ROLE_AUTO;
             }
-            if (nf >= 6 && f[5] && f[5][0]) strncpy(g->alias, f[5], sizeof(g->alias) - 1);
+            if (nf >= 6 && f[5] && f[5][0]) k15_utf8_copy_trunc(g->alias, sizeof(g->alias), f[5]);
             g->power_on = -1;
         }
     }
@@ -307,43 +272,18 @@ static inline int govee_extract_json_str(const char *json, const char *key, char
     return k15_json_extract_str(json, key, out, out_sz);
 }
 
-static inline int govee_extract_json_int(const char *json, const char *key, int *out) {
-    return k15_json_extract_int(json, key, out);
-}
-
-// Strict shared matcher: never merge two distinct non-empty hardware IDs even if they reuse a DHCP IP
-static inline int govee_find_match_idx(const lights_cfg_t *cfg, const char *dev_id, const char *ip) {
-    if (dev_id && dev_id[0]) {
-        for (int i = 0; i < cfg->govee_count; i++) {
-            if (cfg->govee[i].id[0] && strcmp(cfg->govee[i].id, dev_id) == 0)
-                return i;
-        }
-    }
-    if (ip && ip[0]) {
-        for (int i = 0; i < cfg->govee_count; i++) {
-            if (strcmp(cfg->govee[i].ip, ip) == 0) {
-                // Only match by IP if at least one side is a legacy entry lacking a hardware ID
-                if (!dev_id || !dev_id[0] || !cfg->govee[i].id[0])
-                    return i;
-            }
-        }
-    }
-    return -1;
-}
-
 static inline void govee_query_status_unlocked(lights_cfg_t *cfg, int wait_ms) {
     if (cfg->govee_count <= 0) return;
+    for (int i = 0; i < cfg->govee_count; i++) cfg->govee[i].power_on = -1;
     int rx = govee_open_rx4002();
     if (rx < 0) return;
     int tx = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (tx < 0) { close(rx); return; }
 
-    for (int i = 0; i < cfg->govee_count; i++) cfg->govee[i].power_on = -1;
-
     const char *q = "{\"msg\":{\"cmd\":\"devStatus\",\"data\":{}}}";
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < cfg->govee_count; i++) {
-            if (cfg->govee[i].power_on != -1) continue;
+            if (cfg->govee[i].power_on != -1 || !govee_unique(cfg, i)) continue;
             struct sockaddr_in d;
             memset(&d, 0, sizeof(d));
             d.sin_family = AF_INET;
@@ -357,7 +297,7 @@ static inline void govee_query_status_unlocked(lights_cfg_t *cfg, int wait_ms) {
         for (int s = 0; s < slices; s++) {
             int remaining = 0;
             for (int i = 0; i < cfg->govee_count; i++)
-                if (cfg->govee[i].power_on == -1) remaining++;
+                if (cfg->govee[i].power_on == -1 && govee_unique(cfg, i)) remaining++;
             if (remaining == 0) break;
 
             struct pollfd pfd = { .fd = rx, .events = POLLIN };
@@ -369,8 +309,9 @@ static inline void govee_query_status_unlocked(lights_cfg_t *cfg, int wait_ms) {
                 if (n <= 0) continue;
                 buf[n] = '\0';
                 const char *sip = inet_ntoa(from.sin_addr);
-                int onoff = -1;
-                if (govee_extract_json_int(buf, "onOff", &onoff) == 0 && (onoff == 0 || onoff == 1)) {
+                if ((size_t)n >= sizeof(buf) - 1 || memchr(buf, 0, (size_t)n)) continue;
+                int onoff = govee_power(buf);
+                if (onoff >= 0) {
                     for (int i = 0; i < cfg->govee_count; i++) {
                         if (strcmp(cfg->govee[i].ip, sip) == 0) {
                             cfg->govee[i].power_on = onoff;
@@ -429,7 +370,8 @@ static inline int govee_scan_and_merge(lights_cfg_t *cfg, int wait_ms) {
             ssize_t n = recvfrom(rx, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &flen);
             if (n <= 0) continue;
             buf[n] = '\0';
-            if (!strstr(buf, "\"scan\"")) continue;
+            if ((size_t)n >= sizeof(buf) - 1 || memchr(buf, 0, (size_t)n) ||
+                !strstr(buf, "\"scan\"")) continue;
             char ip[24] = "", sku[24] = "", dev_id[32] = "";
             if (govee_extract_json_str(buf, "ip", ip, sizeof(ip)) != 0) {
                 strncpy(ip, inet_ntoa(from.sin_addr), sizeof(ip) - 1);
@@ -437,7 +379,9 @@ static inline int govee_scan_and_merge(lights_cfg_t *cfg, int wait_ms) {
             if (govee_extract_json_str(buf, "sku", sku, sizeof(sku)) != 0) {
                 strcpy(sku, "Govee");
             }
-            govee_extract_json_str(buf, "device", dev_id, sizeof(dev_id));
+            if (govee_extract_json_str(buf, "device", dev_id, sizeof(dev_id)) != 0 ||
+                strcmp(ip, inet_ntoa(from.sin_addr)) != 0 ||
+                strpbrk(dev_id, "|\\\r\n") || strpbrk(sku, "|\\\r\n")) continue;
 
             int dup = -1;
             for (int i = 0; i < seen_count; i++) {
@@ -459,36 +403,7 @@ static inline int govee_scan_and_merge(lights_cfg_t *cfg, int wait_ms) {
     }
     close(rx);
 
-    int changed = 0;
-    for (int s = 0; s < seen_count; s++) {
-        const govee_dev_t *d = &seen[s];
-        int found = govee_find_match_idx(cfg, d->id, d->ip);
-        if (found >= 0) {
-            govee_dev_t *g = &cfg->govee[found];
-            if (strcmp(g->ip, d->ip) != 0) {
-                strncpy(g->ip, d->ip, sizeof(g->ip) - 1);
-                g->ip[sizeof(g->ip) - 1] = '\0';
-                changed++;
-            }
-            if (strcmp(g->sku, d->sku) != 0) {
-                strncpy(g->sku, d->sku, sizeof(g->sku) - 1);
-                g->sku[sizeof(g->sku) - 1] = '\0';
-                changed++;
-            }
-            if (d->id[0] && strcmp(g->id, d->id) != 0) {
-                strncpy(g->id, d->id, sizeof(g->id) - 1);
-                g->id[sizeof(g->id) - 1] = '\0';
-                changed++;
-            }
-        } else if (cfg->govee_count < MAX_GOVEE_DEVS) {
-            govee_dev_t *g = &cfg->govee[cfg->govee_count++];
-            *g = *d;
-            g->enabled = 0; // user explicitly selects lights in K15 UI
-            g->power_on = -1;
-            changed++;
-        }
-    }
-
+    int changed = govee_reconcile(cfg, seen, seen_count);
     govee_query_status_unlocked(cfg, 400);
     govee_lock_release(lfd);
     return changed;
@@ -511,8 +426,7 @@ static inline void govee_sync_if_on_gen(const lights_cfg_t *cfg_in,
 
     // Re-read live config under lock so disabling Govee / deselecting a light takes effect immediately
     lights_cfg_t latest;
-    if (lights_load_cfg(&latest) != 0) latest = *cfg_in;
-    if (!latest.govee_enable || latest.govee_count <= 0) {
+    if (lights_load_cfg(&latest) != 0 || !latest.govee_enable || latest.govee_count <= 0) {
         govee_lock_release(lfd);
         return;
     }
@@ -520,7 +434,7 @@ static inline void govee_sync_if_on_gen(const lights_cfg_t *cfg_in,
     lights_cfg_t sub;
     lights_cfg_defaults(&sub);
     for (int i = 0; i < latest.govee_count; i++) {
-        if (latest.govee[i].enabled && sub.govee_count < MAX_GOVEE_DEVS) {
+        if (latest.govee[i].enabled && govee_unique(&latest, i) && sub.govee_count < MAX_GOVEE_DEVS) {
             sub.govee[sub.govee_count++] = latest.govee[i];
         }
     }
@@ -538,7 +452,7 @@ static inline void govee_sync_if_on_gen(const lights_cfg_t *cfg_in,
 
     // Confirm config wasn't disabled while devStatus was in flight
     lights_cfg_t after;
-    if (lights_load_cfg(&after) == 0 && !after.govee_enable) {
+    if (lights_load_cfg(&after) != 0 || !after.govee_enable || after.knob_mode != latest.knob_mode) {
         govee_lock_release(lfd);
         return;
     }
@@ -553,7 +467,6 @@ static inline void govee_sync_if_on_gen(const lights_cfg_t *cfg_in,
     };
     int on_idx = 0;
     for (int i = 0; i < sub.govee_count; i++) {
-        if (sub.govee[i].power_on != 1) continue; // STRICT: never touch OFF/unreachable lights!
         const uint8_t *col = c1;
         int role = sub.govee[i].role;
         if (role == GOVEE_ROLE_PRIMARY) {
@@ -568,6 +481,9 @@ static inline void govee_sync_if_on_gen(const lights_cfg_t *cfg_in,
             on_idx++;
         }
 
+        // Assign Auto before checking power, so a dark lamp cannot shift other roles.
+        if (!govee_send_allowed(&after, &sub.govee[i])) continue;
+        if (expected_gen && govee_gen_read() != expected_gen) break;
         char msg[160];
         snprintf(msg, sizeof(msg),
             "{\"msg\":{\"cmd\":\"colorwc\",\"data\":{\"color\":{\"r\":%u,\"g\":%u,\"b\":%u},\"colorTemInKelvin\":0}}}",

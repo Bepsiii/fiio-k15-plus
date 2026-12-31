@@ -106,23 +106,50 @@ static inline int k15_json_extract_str(const char *json, const char *key, char *
     size_t i = 0;
     while (*p && *p != '"' && i + 1 < out_sz) out[i++] = *p++;
     out[i] = '\0';
-    return (i > 0) ? 0 : -1;
+    return (i > 0 && *p == '"') ? 0 : -1;
 }
 
-static inline int k15_json_extract_int(const char *json, const char *key, int *out) {
-    if (!json || !key || !out) return -1;
-    char pat[48];
-    int n = snprintf(pat, sizeof(pat), "\"%s\"", key);
-    if (n <= 0 || (size_t)n >= sizeof(pat)) return -1;
-    const char *p = strstr(json, pat);
-    if (!p) return -1;
-    p = strchr(p + n, ':');
-    if (!p) return -1;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '-' && (*p < '0' || *p > '9')) return -1;
-    *out = atoi(p);
+static inline int k15_parse_info(const char *rate, const char *seek, uint32_t *out, int *enabled) {
+    size_t n = strlen(rate);
+    if (n < 3 || n > 4 || strspn(rate, "0123456789") != n ||
+        (strcmp(seek, "0") && strcmp(seek, "1"))) return 0;
+    unsigned long r = strtoul(rate, NULL, 10);
+    if (r < 250 || r > 4000) return 0;
+    *out = (uint32_t)r;
+    *enabled = *seek == '1';
+    return 1;
+}
+
+typedef struct {
+    int dismissed, playing;
+    uint64_t inactive_since;
+} k15_usb_auto_t;
+
+// Observe playback even while a custom screen is visible. Brief disconnects and
+// pauses are part of the same session. Only a sustained stop rearms dismissal.
+static inline int k15_auto_open(k15_usb_auto_t *a, const char *state, int titled,
+                                int visible, int touching, uint64_t now) {
+    if (!strcmp(state, "paused") || !strcmp(state, "playing")) {
+        a->inactive_since = 0;
+        if (!strcmp(state, "paused") || !titled || touching) return 0;
+        int open = !visible && !a->playing && !a->dismissed;
+        a->playing = 1;
+        return open;
+    }
+    if (!a->inactive_since) a->inactive_since = now;
+    if (now - a->inactive_since >= 1500) {
+        a->dismissed = 0;
+        a->playing = 0;
+    }
     return 0;
+}
+
+static inline int k15_usb_row_hit(int x, int y, int width) {
+    return x >= 270 && x < 270 + width && y >= 154 && y < 191;
+}
+
+static inline int k15_usb_seek_hit(int x, int y, int width) {
+    return x >= 258 && x < 258 + width + 25 && y >= 191 && y < 238;
 }
 
 #endif // K15_COMMON_H

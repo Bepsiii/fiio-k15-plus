@@ -153,8 +153,8 @@ typedef struct {
 // 3rd metadata row display mode on USB Now Playing (tap row to cycle): 0=Album, 1=Source, 2=Format
 static int g_usb_sub_mode = 0;
 static int g_usb_minimal = 0; // Tap 240x240 cover art to toggle Minimal full-width display mode
-static int g_usb_user_closed = 0;
-static int g_usb_prev_playing = 0;
+static k15_usb_auto_t g_auto;
+static int g_cancel_release = 0;
 
 static inline int usb_marq_view_w(void) { return g_usb_minimal ? 700 : 336; }
 static inline int usb_rail_w(void)      { return g_usb_minimal ? 712 : 285; }
@@ -199,6 +199,7 @@ static uint64_t pc_track_identity_hash(void) {
     uint64_t h = k15_fnv1a_64(g_pc.title, strlen(g_pc.title) + 1);
     h ^= k15_fnv1a_64(g_pc.artist, strlen(g_pc.artist) + 1) * 1099511628211ULL;
     h ^= (uint64_t)g_pc.duration_ms * 1099511628211ULL;
+    h ^= k15_fnv1a_64(g_pc.source, strlen(g_pc.source) + 1) * 16777619ULL;
     return h;
 }
 
@@ -588,6 +589,9 @@ static void read_pc_state(uint64_t now, int force) {
             memset(&g_pc, 0, sizeof(g_pc));
             strcpy(g_pc.state, "none");
             g_usb_art_ok = 0;
+            if (g_seek_dragging) g_cancel_release = 1;
+            g_seek_dragging = 0;
+            g_seek_hold_until_ms = 0;
         }
         return;
     }
@@ -635,8 +639,9 @@ static void read_pc_state(uint64_t now, int force) {
     }
 
     uint64_t new_th = pc_track_identity_hash();
-    if (new_th != prev_th || strcmp(g_pc.state, "none") == 0 || strcmp(g_pc.state, "stopped") == 0) {
+    if (!g_pc.can_seek || new_th != prev_th || strcmp(g_pc.state, "none") == 0 || strcmp(g_pc.state, "stopped") == 0) {
         // Track changed or stopped: cancel any active drag-to-seek and drop stale seek hold
+        if (g_seek_dragging) g_cancel_release = 1;
         g_seek_dragging = 0;
         g_seek_hold_until_ms = 0;
     } else if (now < g_seek_hold_until_ms && g_pc.at_ms < g_seek_set_ms && new_th == g_seek_track_hash) {
@@ -644,7 +649,7 @@ static void read_pc_state(uint64_t now, int force) {
         g_pc.at_ms = g_seek_set_ms;
     }
 
-    if (!g_pc.cover) {
+    if (!g_pc.cover || !strcmp(g_pc.state, "stopped")) {
         g_usb_art_ok = 0;
         return;
     }
@@ -895,7 +900,7 @@ static void marq_prepare_title(const char *title, uint64_t now) {
     memset(g_marq_strip, 0, sizeof(g_marq_strip));
     if (!f_sys.ok || !*title) return;
 
-    const float px_h = 38.0f;
+    const float px_h = 42.0f;
     float scale = stbtt_ScaleForPixelHeight(&f_sys.info, px_h);
     int asc = 0, desc = 0, gap = 0;
     stbtt_GetFontVMetrics(&f_sys.info, &asc, &desc, &gap);
@@ -1187,7 +1192,7 @@ static void build_bg_cache(int theme_idx, uint32_t bg_rgb) {
     cur_is_light = (luma > 135);
 
     uint32_t col_text = cur_is_light ? 0x262A2Eu : 0xD4DCE4u;
-    uint32_t col_sub  = cur_is_light ? 0x5C646Cu : 0x8E98A2u;
+    uint32_t col_sub  = cur_is_light ? 0x424950u : 0xB9C2C9u;
     uint32_t col_grid = cur_is_light ? lerp_rgb(bg_rgb, 0x000000u, 0.16f)
                                      : lerp_rgb(bg_rgb, 0xFFFFFFu, 0.13f);
     uint32_t col_base = cur_is_light ? lerp_rgb(bg_rgb, 0x000000u, 0.30f)
@@ -1211,7 +1216,7 @@ static void build_bg_cache(int theme_idx, uint32_t bg_rgb) {
         draw_text(bg_cache, &f_sys, 22.0f, PLOT_X - 10 - w, ly, lbl,
                   db == 0 ? pal->accent : col_text, 245);
     }
-    draw_text(bg_cache, &f_sys, 17.0f, 14, PLOT_Y + PLOT_H + 9, "dB", col_sub, 235);
+    draw_text(bg_cache, &f_sys, 20.0f, 14, PLOT_Y + PLOT_H + 9, "dB", col_sub, 235);
 
     // Clean FiiO SourceHanSans vertical Hz ticks & labels
     static const struct { float hz; const char *lbl; } hz_ticks[] = {
@@ -1222,19 +1227,19 @@ static void build_bg_cache(int theme_idx, uint32_t bg_rgb) {
     for (size_t i = 0; i < sizeof(hz_ticks) / sizeof(hz_ticks[0]); i++) {
         int x = (int)(freq_to_x(hz_ticks[i].hz) + 0.5f);
         fill_rect(bg_cache, x, PLOT_Y, 1, PLOT_H, col_grid, 140);
-        int w = measure_text(&f_sys, 21.0f, hz_ticks[i].lbl);
+        int w = measure_text(&f_sys, 23.0f, hz_ticks[i].lbl);
         int lx = x - w / 2;
         if (lx < PLOT_X) lx = PLOT_X;
         if (lx + w > SCR_W - 6) lx = SCR_W - 6 - w;
-        draw_text(bg_cache, &f_sys, 21.0f, lx, PLOT_Y + PLOT_H + 8,
+        draw_text(bg_cache, &f_sys, 23.0f, lx, PLOT_Y + PLOT_H + 6,
                   hz_ticks[i].lbl, col_text, 245);
     }
 
     // L / R legend matching current theme's bar colors
     fill_rect(bg_cache, 10, 74, 9, 9, pal->l_hi, 255);
-    draw_text(bg_cache, &f_sys, 17.0f, 23, 69, "L", col_text, 240);
+    draw_text(bg_cache, &f_sys, 20.0f, 23, 69, "L", col_text, 240);
     fill_rect(bg_cache, 10, 124, 9, 9, pal->r_hot, 255);
-    draw_text(bg_cache, &f_sys, 17.0f, 23, 119, "R", col_text, 240);
+    draw_text(bg_cache, &f_sys, 20.0f, 23, 119, "R", col_text, 240);
 
     // Precompute vertical L/R color ramps for this theme
     for (int r = 0; r < PLOT_H; r++) {
@@ -1377,7 +1382,7 @@ static void render_lights_ui(void) {
     uint32_t hairline = cur_is_light ? lerp_rgb(cur_bg, 0x000000u, 0.14f)
                                      : lerp_rgb(cur_bg, 0xFFFFFFu, 0.12f);
     uint32_t col_txt = cur_is_light ? 0x1A1E22u : 0xDCE2E8u;
-    uint32_t col_sub = cur_is_light ? 0x5A626Au : 0x8E96A0u;
+    uint32_t col_sub = cur_is_light ? 0x424950u : 0xB9C2C9u;
     uint32_t acc     = pal->accent;
     int ar = (acc >> 16) & 255, ag = (acc >> 8) & 255, ab = acc & 255;
     int acc_luma = (ar * 299 + ag * 587 + ab * 114) / 1000;
@@ -1441,6 +1446,7 @@ static void render_lights_ui(void) {
         fill_rrect(canvas, px, py, pw, ph, 3, c1_u32, 245);
     }
 
+    static const char *role_lbl[4] = { "Auto", "Prim", "Acc", "Mix" };
     // ================= RIGHT COLUMN: GOVEE LIGHTING (x=536..992) =================
     draw_text(canvas, &f_sys, 24.0f, 536, 106, "Govee Lighting", col_txt, 250);
     if (g_lcfg.govee_count > 4) {
@@ -1488,15 +1494,14 @@ static void render_lights_ui(void) {
             draw_text(canvas, &f_sys, 17.0f, gx + 33, gy + 41, pwr_lbl,
                       (g->power_on == 1) ? 0x38D86Cu : col_sub, 250);
 
-            static const char *role_lbl[4] = { "Auto", "Prim", "Acc", "Mix" };
-            int ridx = (g->role >= 0 && g->role <= 3) ? g->role : 0;
-            uint32_t rcol = col_sub;
-            if (ridx == GOVEE_ROLE_PRIMARY) rcol = c1_u32;
-            else if (ridx == GOVEE_ROLE_ACCENT) rcol = c2_u32;
-            else if (ridx == GOVEE_ROLE_BLEND) rcol = lerp_rgb(c1_u32, c2_u32, 0.5f);
+            int ridx = g->role;
+            uint32_t rcol = ridx == GOVEE_ROLE_PRIMARY ? c1_u32 :
+                            ridx == GOVEE_ROLE_ACCENT ? c2_u32 :
+                            ridx == GOVEE_ROLE_BLEND ? lerp_rgb(c1_u32, c2_u32, 0.5f) : col_sub;
             fill_rrect(canvas, gx + gw - 70, gy + 39, 58, 22, 11, track, 220);
-            draw_centered_text(canvas, 15.0f, gx + gw - 70, gy + 39, 58, 22,
-                               role_lbl[ridx], rcol, 250);
+            fill_circle(canvas, gx + gw - 61, gy + 50, 4, rcol, 255);
+            draw_centered_text(canvas, 17.0f, gx + gw - 54, gy + 39, 40, 22,
+                               role_lbl[ridx], col_txt, 255);
         }
     } else {
         int start_i = lights_govee_page * 4;
@@ -1515,8 +1520,11 @@ static void render_lights_ui(void) {
                              : (g->power_on == 0 ? 0x767E86u : 0xCFA838u);
             fill_circle(canvas, gx + 14, gy + 16, 4, dot_col, 255);
             const char *disp_name = g->alias[0] ? g->alias : g->sku;
-            draw_text_clipped(canvas, 19.0f, gx + 26, gy + 6, gw - 34, disp_name,
+            draw_text_clipped(canvas, 20.0f, gx + 24, gy + 5, gw - 92, disp_name,
                               sel ? acc_txt : col_txt, 255);
+            fill_rrect(canvas, gx + gw - 62, gy + 3, 58, 27, 12, track, 255);
+            draw_centered_text(canvas, 18.0f, gx + gw - 62, gy + 3, 58, 27,
+                               role_lbl[g->role], col_txt, 255);
         }
     }
 }
@@ -1528,6 +1536,7 @@ static int in_box(int x, int y, int bx, int by, int bw, int bh) {
 typedef struct {
     lights_cfg_t cfg;
     int save_needed;
+    lights_cfg_t original;
 } scan_result_t;
 
 static void cancel_govee_bg_scan(void) {
@@ -1562,7 +1571,7 @@ static void start_govee_bg_job(int full_scan, int wait_ms) {
             if (fd != pfd[1]) close(fd);
         }
         scan_result_t res;
-        res.cfg = snap;
+        res.cfg = res.original = snap;
         res.save_needed = 0;
         if (full_scan) {
             int ch = govee_scan_and_merge(&res.cfg, wait_ms);
@@ -1601,7 +1610,10 @@ static void poll_govee_bg_job(void) {
         if (r > 0) {
             g_scan_rx_got += (size_t)r;
             if (g_scan_rx_got >= sizeof(rx_buf)) {
-                // Merge using strict shared hardware-ID matcher (never conflates distinct IDs)
+                // A manual config edit can land while discovery is in flight.
+                // Retain live preferences. Never restore a removed device from an old scan.
+                lights_cfg_t disk;
+                if (lights_load_cfg(&disk) == 0) g_lcfg = disk;
                 for (int i = 0; i < rx_buf.cfg.govee_count; i++) {
                     const govee_dev_t *src = &rx_buf.cfg.govee[i];
                     int found = govee_find_match_idx(&g_lcfg, src->id, src->ip);
@@ -1610,11 +1622,13 @@ static void poll_govee_bg_job(void) {
                         strncpy(g_lcfg.govee[found].sku, src->sku, sizeof(g_lcfg.govee[found].sku) - 1);
                         if (src->id[0]) strncpy(g_lcfg.govee[found].id, src->id, sizeof(g_lcfg.govee[found].id) - 1);
                         g_lcfg.govee[found].power_on = src->power_on;
-                    } else if (g_lcfg.govee_count < MAX_GOVEE_DEVS) {
+                    } else if (g_lcfg.govee_count < MAX_GOVEE_DEVS &&
+                               govee_find_match_idx(&rx_buf.original, src->id, src->ip) < 0) {
                         g_lcfg.govee[g_lcfg.govee_count++] = *src;
                     }
                 }
                 if (rx_buf.save_needed) lights_save_cfg(&g_lcfg);
+                curve_mode = g_lcfg.fft_curve;
                 g_scan_rx_got = 0;
                 close(g_scan_pipe_fd);
                 g_scan_pipe_fd = -1;
@@ -1742,16 +1756,16 @@ static void usb_draw_title_region(uint64_t now) {
     usb_fill_bg_rect(canvas, 270, 58, vw, MARQ_H + 2);
     marq_prepare_title(title, now);
     int m_off = marq_calc_offset(now, playing, NULL);
-    draw_marq_title(canvas, 270, 64, col_txt, m_off);
+    draw_marq_title(canvas, 270, 60, col_txt, m_off);
     fb_damage_rect(270, 58, vw, MARQ_H + 2);
 }
 
 static void usb_draw_progress_region(uint64_t now) {
     const fiio_palette_t *pal = &k_themes[cur_theme_idx];
     uint32_t col_txt  = cur_is_light ? 0x1A1E22u : 0xC4CBD1u;
-    uint32_t col_sub  = cur_is_light ? 0x525860u : 0xB4BCC2u;
-    uint32_t rail_col = cur_is_light ? lerp_rgb(cur_bg, 0x000000u, 0.22f)
-                                     : lerp_rgb(cur_bg, 0xFFFFFFu, 0.20f);
+    uint32_t col_sub  = cur_is_light ? 0x41464Au : 0xC4CBD1u;
+    uint32_t rail_col = cur_is_light ? lerp_rgb(cur_bg, 0x000000u, 0.54f)
+                                     : 0xC4CBD1u;
     uint32_t acc      = pal->accent;
 
     int playing = (strcmp(g_pc.state, "playing") == 0);
@@ -1769,7 +1783,7 @@ static void usb_draw_progress_region(uint64_t now) {
         uint64_t adv = (uint64_t)pos_ms + ((now - g_pc.at_ms) * (uint64_t)rate) / 1000ULL;
         pos_ms = (g_pc.duration_ms > 0 && adv > g_pc.duration_ms) ? g_pc.duration_ms : (uint32_t)adv;
     }
-    fill_rect(canvas, bx, by, bw, 4, rail_col, 255);
+    fill_rect(canvas, bx, by, bw, 4, rail_col, active && g_pc.can_seek ? 225 : 115);
     if (active && g_pc.duration_ms > 0) {
         float frac = (float)pos_ms / (float)g_pc.duration_ms;
         if (frac < 0.0f) frac = 0.0f;
@@ -1788,9 +1802,9 @@ static void usb_draw_progress_region(uint64_t now) {
         unsigned cs = pos_ms / 1000, ds = g_pc.duration_ms / 1000;
         snprintf(t_cur, sizeof(t_cur), "%u:%02u", cs / 60, cs % 60);
         snprintf(t_dur, sizeof(t_dur), "%u:%02u", ds / 60, ds % 60);
-        draw_text(canvas, &f_sys, 17.0f, bx, 217, t_cur, g_seek_dragging ? acc : col_sub, 245);
-        int dw = measure_text(&f_sys, 17.0f, t_dur);
-        draw_text(canvas, &f_sys, 17.0f, bx + bw - dw, 217, t_dur, col_sub, 240);
+        draw_text(canvas, &f_sys, 20.0f, bx, 215, t_cur, g_seek_dragging ? acc : col_sub, 245);
+        int dw = measure_text(&f_sys, 20.0f, t_dur);
+        draw_text(canvas, &f_sys, 20.0f, bx + bw - dw, 215, t_dur, col_sub, 240);
     }
     fb_damage_rect(264, 194, bw + 20, 44);
 }
@@ -1843,7 +1857,7 @@ static void render_usb_now_playing(uint64_t now) {
     copy_live_fiio_topbar_shifted(canvas);
 
     uint32_t col_sub = cur_is_light ? 0x4E545Cu : 0xC4CBD1u;
-    uint32_t col_dim = cur_is_light ? 0x6E767Eu : 0xB0B8BEu;
+    uint32_t col_dim = cur_is_light ? 0x454A50u : 0xC4CBD1u;
 
     int playing   = (strcmp(g_pc.state, "playing") == 0);
     int active    = (playing || strcmp(g_pc.state, "paused") == 0);
@@ -1855,26 +1869,26 @@ static void render_usb_now_playing(uint64_t now) {
 
     const char *artist = (active && g_pc.artist[0]) ? g_pc.artist
                        : (active ? "" : (connected ? "Waiting for PC playback" : "PC companion offline"));
-    draw_text_clipped(canvas, 25.0f, 271, 124, text_w, artist, col_sub, 250);
+    draw_text_clipped(canvas, 28.0f, 271, 120, text_w, artist, col_sub, 250);
 
     if (active) {
         const char *row3 = NULL;
-        if (g_usb_sub_mode == 1 && g_pc.source[0]) row3 = g_pc.source;
-        else if (g_usb_sub_mode == 2 && g_pc.format[0]) row3 = g_pc.format;
+        if (g_usb_sub_mode == 1) row3 = g_pc.source[0] ? g_pc.source : "Windows PC";
+        else if (g_usb_sub_mode == 2) row3 = g_pc.format[0] ? g_pc.format : "Format unavailable";
         else if (g_pc.album[0]) row3 = g_pc.album;
         else if (g_pc.source[0]) row3 = g_pc.source;
         else if (g_pc.format[0]) row3 = g_pc.format;
 
         if (row3 && *row3) {
-            char subbuf[128];
+            char subbuf[288];
             if (g_pc.rate_milli != 1000 && g_pc.rate_milli >= 250) {
-                snprintf(subbuf, sizeof(subbuf), "%s  ·  %.2gx", row3, (double)g_pc.rate_milli / 1000.0);
-                draw_text_clipped(canvas, 21.0f, 271, 164, text_w, subbuf, col_dim, 240);
+                snprintf(subbuf, sizeof(subbuf), "%s  ·  %.3gx", row3, (double)g_pc.rate_milli / 1000.0);
+                draw_text_clipped(canvas, 24.0f, 271, 160, text_w, subbuf, col_dim, 240);
             } else {
-                draw_text_clipped(canvas, 21.0f, 271, 164, text_w, row3, col_dim, 240);
+                draw_text_clipped(canvas, 24.0f, 271, 160, text_w, row3, col_dim, 240);
             }
         } else {
-            draw_text_clipped(canvas, 21.0f, 271, 164, text_w, "Windows PC", col_dim, 235);
+            draw_text_clipped(canvas, 24.0f, 271, 160, text_w, "Windows PC", col_dim, 235);
         }
     } else {
         uint32_t dot_col = connected ? 0x38D86Cu : 0x767E86u;
@@ -1905,40 +1919,6 @@ static uint64_t fnv_str(uint64_t h, const char *s) {
     return fnv_bytes(h, s, strlen(s) + 1);
 }
 
-static uint64_t hash_usb_ui(uint64_t now, int vol_active) {
-    uint64_t h = 14695981039346656037ULL;
-    int playing = (strcmp(g_pc.state, "playing") == 0);
-    int active  = (playing || strcmp(g_pc.state, "paused") == 0);
-    const char *title = (active && g_pc.title[0]) ? g_pc.title : "USB DAC";
-    marq_prepare_title(title, now);
-    int m_off = marq_calc_offset(now, playing, NULL);
-
-    uint32_t pos_ms = g_pc.position_ms;
-    if (g_seek_dragging) {
-        pos_ms = g_seek_drag_ms;
-    } else if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
-        uint32_t rate = (g_pc.rate_milli >= 250 && g_pc.rate_milli <= 4000) ? g_pc.rate_milli : 1000u;
-        uint64_t adv = (uint64_t)pos_ms + ((now - g_pc.at_ms) * (uint64_t)rate) / 1000ULL;
-        pos_ms = (g_pc.duration_ms > 0 && adv > g_pc.duration_ms) ? g_pc.duration_ms : (uint32_t)adv;
-    }
-    uint32_t pos_key = g_seek_dragging ? (pos_ms / 100u) : (pos_ms / 1000u);
-    h = fnv_str(h, g_pc.state);
-    h = fnv_str(h, g_pc.title);
-    h = fnv_str(h, g_pc.artist);
-    h = fnv_str(h, g_pc.album);
-    h = fnv_bytes(h, &g_pc.duration_ms, sizeof(g_pc.duration_ms));
-    h = fnv_bytes(h, &pos_key, sizeof(pos_key));
-    h = fnv_bytes(h, &m_off, sizeof(m_off));
-    h = fnv_bytes(h, &g_seek_dragging, sizeof(g_seek_dragging));
-    h = fnv_bytes(h, &g_usb_art_ok, sizeof(g_usb_art_ok));
-    h = fnv_bytes(h, &g_usb_art_ino, sizeof(g_usb_art_ino));
-    h = fnv_bytes(h, g_ui_c1, sizeof(g_ui_c1));
-    h = fnv_bytes(h, g_ui_c2, sizeof(g_ui_c2));
-    h = fnv_bytes(h, &vol_active, sizeof(vol_active));
-    if (vol_active) h = fnv_bytes(h, &g_vol_val, sizeof(g_vol_val));
-    return h;
-}
-
 static uint64_t hash_lights_ui(int vol_active) {
     uint64_t h = 14695981039346656037ULL;
     h = fnv_bytes(h, &g_lcfg, sizeof(g_lcfg));
@@ -1959,35 +1939,12 @@ static void handle_usb_tap(int x, int y) {
         g_ui_dirty = 1;
         return;
     }
-    // Tap 3rd metadata row (x=270..606, y=156..190) -> cycle Album / Source App / Audio Format
-    if (in_box(x, y, 270, 154, 336, 36)) {
+    if (k15_usb_row_hit(x, y, usb_marq_view_w())) {
         g_usb_sub_mode = (g_usb_sub_mode + 1) % 3;
         g_ui_dirty = 1;
         return;
     }
-    // Progress bar tap-to-seek (only when media session reports seekable)
-    int bw = usb_rail_w();
-    if (g_pc.can_seek && g_pc.duration_ms > 0 &&
-        (strcmp(g_pc.state, "playing") == 0 || strcmp(g_pc.state, "paused") == 0) &&
-        in_box(x, y, 258, 184, bw + 25, 50)) {
-        int px = x;
-        if (px < 271) px = 271;
-        if (px > 271 + bw) px = 271 + bw;
-        uint32_t target_ms = (uint32_t)(((double)(px - 271) / (double)bw) * (double)g_pc.duration_ms + 0.5);
-        if (target_ms > g_pc.duration_ms) target_ms = g_pc.duration_ms;
-        uint64_t tnow = mono_ms();
-        g_pc.position_ms = target_ms;
-        g_pc.at_ms = tnow;
-        g_seek_target_ms = target_ms;
-        g_seek_set_ms = tnow;
-        g_seek_track_hash = pc_track_identity_hash();
-        g_seek_hold_until_ms = tnow + 1000;
-        char scmd[24];
-        snprintf(scmd, sizeof(scmd), "S%u", target_ms);
-        send_pc_ctl(scmd);
-        g_ui_dirty = 1;
-        return;
-    }
+    // Both taps and drags on the rail are committed by the touch release path.
     // In Minimal mode, tapping anywhere on the right pane reveals full controls
     if (g_usb_minimal) {
         if (x >= 620 && y >= TOPBAR_H) {
@@ -1996,15 +1953,15 @@ static void handle_usb_tap(int x, int y) {
         }
         return;
     }
-    // Top-left icon (x=696, y=92): Lights panel
-    if (in_box(x, y, 636, 48, 114, 88)) {
+    int btn = usb_hit_button(x, y);
+    if (btn == 1) {
         lights_return_usb = 1;
         enter_lights_ui();
         g_ui_dirty = 1;
         return;
     }
     // Top-center icon (x=804, y=98): 50 fps Stereo FFT (via PC WASAPI loopback)
-    if (in_box(x, y, 750, 48, 108, 88)) {
+    if (btn == 2) {
         usb_mode = 0;
         lights_mode = 0;
         g_usb_canvas_ready = 0;
@@ -2014,22 +1971,22 @@ static void handle_usb_tap(int x, int y) {
         return;
     }
     // Top-right icon (x=912, y=98): Close back to stock USB DAC screen
-    if (in_box(x, y, 858, 48, 114, 88)) {
-        g_usb_user_closed = 1;
+    if (btn == 3) {
+        g_auto.dismissed = 1;
         open_swipe_dir = +1;
         close_spec(1);
         return;
     }
     // Bottom transport row (y=140..236): Prev | Play/Pause | Next
-    if (in_box(x, y, 636, 140, 114, 96)) {
+    if (btn == 4) {
         send_pc_ctl("b");
         return;
     }
-    if (in_box(x, y, 750, 140, 108, 96)) {
+    if (btn == 5) {
         send_pc_ctl("p");
         return;
     }
-    if (in_box(x, y, 858, 140, 114, 96)) {
+    if (btn == 6) {
         send_pc_ctl("n");
         return;
     }
@@ -2116,7 +2073,13 @@ static void handle_lights_tap(int x, int y) {
             int i = start_i + k;
             int gx = 536 + (k % 2) * 234;
             int gy = 152 + (k / 2) * 38;
-            if (in_box(x, y, gx, gy, 222, 36)) {
+            if (in_box(x, y, gx + 156, gy, 66, 36)) {
+                g_lcfg.govee[i].role = (g_lcfg.govee[i].role + 1) % 4;
+                lights_save_cfg(&g_lcfg);
+                g_ui_dirty = 1;
+                return;
+            }
+            if (in_box(x, y, gx, gy, 156, 36)) {
                 g_lcfg.govee[i].enabled ^= 1;
                 if (g_lcfg.govee[i].enabled) g_lcfg.govee_enable = 1;
                 lights_save_cfg(&g_lcfg);
@@ -2278,6 +2241,7 @@ static void close_spec(int animate) {
     g_seek_dragging = 0;
     g_usb_pressed_btn = 0;
     g_usb_canvas_ready = 0;
+    g_fft_need_reset = 1;
 }
 
 static void sample_bands(const float *src, float *dst) {
@@ -2340,6 +2304,9 @@ int main(int argc, char **argv) {
     uint64_t last_lights_hash = 0;
     int prev_vol_active = 0;
     int fft_silent = 0;
+    uint64_t last_cfg_poll = 0;
+    struct stat cfg_stat = {0};
+    stat(LIGHTS_CFG_PATH, &cfg_stat);
 
     while (!g_quit) {
         struct pollfd pfds[3];
@@ -2378,6 +2345,29 @@ int main(int argc, char **argv) {
             poll_govee_bg_job();
         }
 
+        if (now - last_cfg_poll >= 1000) {
+            last_cfg_poll = now;
+            struct stat sb;
+            if (!stat(LIGHTS_CFG_PATH, &sb) &&
+                (sb.st_ino != cfg_stat.st_ino || sb.st_size != cfg_stat.st_size ||
+                 sb.st_mtim.tv_sec != cfg_stat.st_mtim.tv_sec ||
+                 sb.st_mtim.tv_nsec != cfg_stat.st_mtim.tv_nsec)) {
+                lights_cfg_t cfg;
+                if (!lights_load_cfg(&cfg)) {
+                    for (int i = 0; i < cfg.govee_count; ++i) {
+                        govee_dev_t *g = &cfg.govee[i];
+                        int old = govee_find_match_idx(&g_lcfg, g->id, g->ip);
+                        if (old >= 0 && !strcmp(g_lcfg.govee[old].ip, g->ip))
+                            g->power_on = g_lcfg.govee[old].power_on;
+                    }
+                    if (cfg.auto_usb != g_lcfg.auto_usb) g_auto = (k15_usb_auto_t){0};
+                    curve_mode = cfg.fft_curve;
+                    g_lcfg = cfg;
+                    cfg_stat = sb;
+                    g_ui_dirty = 1;
+                }
+            }
+        }
         int prev_mode = cur_input_mode;
         tail_poll_vu(&tail, &vu_on, &vu_since_ms);
         tail_poll_player_vol(&ptail, now);
@@ -2387,14 +2377,20 @@ int main(int argc, char **argv) {
             if (m >= 0) cur_input_mode = m;
         }
         // Close entire custom overlay cleanly on ANY input mode change (including Lights entered from FFT)
-        if (cur_input_mode != prev_mode && spec_visible) {
+        if (cur_input_mode != prev_mode) {
+            if (stroke_started) g_cancel_release = 1;
+            g_auto = (k15_usb_auto_t){0};
+            last_tap_ms = 0;
             close_spec(0);
         }
 
         if (key_i >= 0 && (pfds[key_i].revents & POLLIN)) {
             struct input_event ev;
             while (read(key_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                if (ev.type == EV_KEY && ev.value == 1 && ev.code == K15_KEY_MENU) close_spec(0);
+                if (ev.type == EV_KEY && ev.value == 1 && ev.code == K15_KEY_MENU && spec_visible) {
+                    if (cur_input_mode == 1) g_auto.dismissed = 1;
+                    close_spec(0);
+                }
             }
         }
 
@@ -2420,7 +2416,7 @@ int main(int argc, char **argv) {
                                 int bw = usb_rail_w();
                                 if (g_pc.can_seek && g_pc.duration_ms > 0 &&
                                     (strcmp(g_pc.state, "playing") == 0 || strcmp(g_pc.state, "paused") == 0) &&
-                                    in_box(sx, sy, 258, 184, bw + 25, 50)) {
+                                    k15_usb_seek_hit(sx, sy, bw)) {
                                     int px = sx < 271 ? 271 : (sx > 271 + bw ? 271 + bw : sx);
                                     g_seek_dragging = 1;
                                     g_seek_track_hash = pc_track_identity_hash();
@@ -2477,7 +2473,14 @@ int main(int argc, char **argv) {
                                 fb_present_damaged(canvas);
                             }
                         }
+                        if (g_cancel_release) { g_cancel_release = 0; continue; }
                         if (g_seek_dragging) {
+                            read_pc_state(now, 1);
+                            if (!g_seek_dragging || !g_pc.can_seek) {
+                                g_cancel_release = 0;
+                                g_ui_dirty = 1;
+                                continue;
+                            }
                             g_seek_dragging = 0;
                             if (pc_track_identity_hash() == g_seek_track_hash && g_pc.duration_ms > 0) {
                                 uint32_t target_ms = g_seek_drag_ms;
@@ -2580,7 +2583,7 @@ int main(int argc, char **argv) {
                                     g_ui_dirty = 1;
                                 }
                             } else if (ady >= 36 || adx >= 48) {
-                                if (usb_mode) g_usb_user_closed = 1;
+                                if (cur_input_mode == 1) g_auto.dismissed = 1;
                                 open_swipe_dir = (eff_dy > 0) ? -1 : +1;
                                 close_spec(1);
                             }
@@ -2590,14 +2593,11 @@ int main(int argc, char **argv) {
             }
         }
 
-        // Optional Auto-Open USB Now Playing when a new PC playback session begins (respects manual close)
-        if (!spec_visible && cur_input_mode == 1 && g_lcfg.auto_usb) {
-            read_pc_state(now, 0);
-            int now_playing = (strcmp(g_pc.state, "playing") == 0 && g_pc.title[0] != '\0');
-            if (!now_playing && strcmp(g_pc.state, "paused") != 0) {
-                g_usb_user_closed = 0; // Reset manual close once playback fully stops
-            }
-            if (now_playing && !g_usb_prev_playing && !g_usb_user_closed) {
+        // Track one playback session across USB, FFT, Lights and the stock screen.
+        if (cur_input_mode == 1 && g_lcfg.auto_usb) {
+            if (!usb_mode || lights_mode) read_pc_state(now, 0);
+            if (k15_auto_open(&g_auto, g_pc.state, g_pc.title[0] != 0, spec_visible,
+                              down || stroke_started, now)) {
                 open_swipe_dir = -1;
                 snapshot_page0();
                 int th = read_fiio_theme();
@@ -2615,7 +2615,6 @@ int main(int argc, char **argv) {
                 last_draw_ms = mono_ms();
                 g_ui_dirty = 1;
             }
-            g_usb_prev_playing = now_playing;
         }
 
         if (spec_visible) {
@@ -2690,21 +2689,18 @@ int main(int argc, char **argv) {
                     fade_step = 999; // final clean 100% art frame
                 }
 
-                if (!g_usb_canvas_ready || g_vol_dirty || g_ui_dirty || sh != last_static_usb_hash || vol_active) {
-                    int need_full = (!g_usb_canvas_ready || g_vol_dirty || g_ui_dirty || sh != last_static_usb_hash);
-                    if (need_full) {
-                        g_vol_dirty = 0;
-                        g_ui_dirty = 0;
-                        last_static_usb_hash = sh;
-                        last_marq_off = m_off;
-                        last_prog_key = prog_key;
-                        last_art_fade_step = fade_step;
-                        last_topbar_sync_ms = now;
-                        last_draw_ms = now;
-                        render_usb_now_playing(now);
-                        draw_volume_hud(now);
-                        fb_present(canvas);
-                    }
+                if (!g_usb_canvas_ready || g_vol_dirty || g_ui_dirty || sh != last_static_usb_hash) {
+                    g_vol_dirty = 0;
+                    g_ui_dirty = 0;
+                    last_static_usb_hash = sh;
+                    last_marq_off = m_off;
+                    last_prog_key = prog_key;
+                    last_art_fade_step = fade_step;
+                    last_topbar_sync_ms = now;
+                    last_draw_ms = now;
+                    render_usb_now_playing(now);
+                    draw_volume_hud(now);
+                    fb_present(canvas);
                 } else {
                     // Dirty-region incremental updates (~92% less framebuffer traffic!)
                     int any_dirty = 0;
@@ -2713,7 +2709,8 @@ int main(int argc, char **argv) {
                         usb_draw_art_region(now);
                         any_dirty = 1;
                     }
-                    if (m_off != last_marq_off) {
+                    // Only the title intersects the composited HUD. Rebuild it on dismissal.
+                    if (!vol_active && m_off != last_marq_off) {
                         last_marq_off = m_off;
                         usb_draw_title_region(now);
                         any_dirty = 1;

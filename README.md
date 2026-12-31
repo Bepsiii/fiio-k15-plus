@@ -147,8 +147,12 @@ export K15_HOST=192.168.1.50
 | **FFT Screen** | Tap **`Lights`** (top-right pill) | Opens the Knob LED & Govee LAN Lights control panel |
 | **FFT / Lights Screen** | **Swipe** (any direction) or press **Menu** | Slides back to the stock VU meter |
 | **USB DAC Screen** | **Double-tap** below top bar (or single-tap VU meter) | Opens the FiiO-styled **USB PC Now Playing** screen (tap/drag progress bar to seek, tap 3rd row to cycle Album/Source/Format, tap cover art for Minimal full-width mode) |
-| **Lights Screen (Govee cards)** | Tap card / tap bottom-right role pill | Toggles light ON/OFF sync, or cycles persistent color role (`Auto` / `Prim` / `Acc` / `Mix`) |
+| **Lights Screen (Govee cards)** | Tap card / tap the role pill on the right | Toggles sync for that light, or cycles its persistent color role (`Auto` / `Prim` / `Acc` / `Mix`) |
 | **USB DAC Mode (IR Remote)** | Play/Pause, Next, Previous | Controls active Windows PC media playback via SMTC |
+
+With `auto_usb=1`, closing the player keeps it closed across pause/resume and brief reconnects. A stop of at least 1.5 seconds or an input change rearms automatic opening. The Format row reports the Windows shared mix rate, which can differ from the recording's sample rate.
+
+If discovery finds a different device at a saved address, the old entry keeps its alias and role with `-` as its unresolved address. Scan again when the original light is reachable. The picker never sends a power command.
 
 ### Optional: Windows PC USB DAC Companion (Auto-Start Silently on Login)
 
