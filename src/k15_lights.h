@@ -36,14 +36,21 @@
 #define KNOB_MODE_SPLIT    1  // Knob 1 (0..2) = Primary, Knob 2 (3..5) = Accent
 #define KNOB_MODE_PRIMARY  2  // All 6 LEDs = Primary
 
+#define GOVEE_ROLE_AUTO    0  // Alternates Primary/Accent (or Primary in Solid knob mode)
+#define GOVEE_ROLE_PRIMARY 1  // Always receives album Primary color
+#define GOVEE_ROLE_ACCENT  2  // Always receives album Accent color
+#define GOVEE_ROLE_BLEND   3  // Always receives 50/50 midpoint blend of Primary & Accent
+
 #define MAX_GOVEE_DEVS     8
 
 typedef struct {
     char ip[24];
     char sku[24];
-    char id[32];   // Stable Govee LAN hardware device ID (survives DHCP IP changes)
-    int enabled;   // 1 = synced with song art, 0 = ignored
-    int power_on;  // runtime only: 1 = ON, 0 = OFF, -1 = unknown
+    char id[32];    // Stable Govee LAN hardware device ID (survives DHCP IP changes)
+    char alias[24]; // Optional local friendly name in lights.conf (shown in UI if non-empty)
+    int role;       // GOVEE_ROLE_AUTO / PRIMARY / ACCENT / BLEND
+    int enabled;    // 1 = synced with song art, 0 = ignored
+    int power_on;   // runtime only: 1 = ON, 0 = OFF, -1 = unknown
 } govee_dev_t;
 
 typedef struct {
@@ -52,6 +59,7 @@ typedef struct {
     int govee_enable;
     int fft_curve;
     int auto_usb;      // 0 = manual double-tap, 1 = auto-open USB Now Playing on playback
+    int ambient_bg;    // 0 = stock solid grey, 1 = subtle blurred artwork ambient backdrop
     int govee_count;
     govee_dev_t govee[MAX_GOVEE_DEVS];
 } lights_cfg_t;
@@ -84,29 +92,31 @@ static inline int lights_load_cfg(lights_cfg_t *cfg) {
         } else if (strcmp(k, "govee_enable") == 0) cfg->govee_enable = atoi(v) ? 1 : 0;
         else if (strcmp(k, "fft_curve") == 0) cfg->fft_curve = atoi(v) ? 1 : 0;
         else if (strcmp(k, "auto_usb") == 0) cfg->auto_usb = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "ambient_bg") == 0) cfg->ambient_bg = atoi(v) ? 1 : 0;
         else if (strcmp(k, "govee") == 0 && cfg->govee_count < MAX_GOVEE_DEVS) {
-            // Format: ip|sku|enabled[|device_id]
-            char *p1 = strchr(v, '|');
-            if (!p1) continue;
-            *p1 = '\0';
-            char *sku = p1 + 1;
-            char *p2 = strchr(sku, '|');
-            int en = 0;
-            char *dev_id = NULL;
-            if (p2) {
-                *p2 = '\0';
-                char *en_s = p2 + 1;
-                char *p3 = strchr(en_s, '|');
-                if (p3) { *p3 = '\0'; dev_id = p3 + 1; }
-                en = atoi(en_s) ? 1 : 0;
+            // Backwards-compatible format: ip|sku|enabled[|device_id[|role[|alias]]]
+            char *f[6] = { v, NULL, NULL, NULL, NULL, NULL };
+            int nf = 1;
+            char *cur = v;
+            while (nf < 6) {
+                char *bar = strchr(cur, '|');
+                if (!bar) break;
+                *bar = '\0';
+                f[nf++] = bar + 1;
+                cur = bar + 1;
             }
-            if (v[0] == '\0') continue;
+            if (nf < 2 || f[0][0] == '\0') continue;
             govee_dev_t *g = &cfg->govee[cfg->govee_count++];
             memset(g, 0, sizeof(*g));
-            strncpy(g->ip, v, sizeof(g->ip) - 1);
-            strncpy(g->sku, sku[0] ? sku : "Govee", sizeof(g->sku) - 1);
-            if (dev_id && dev_id[0]) strncpy(g->id, dev_id, sizeof(g->id) - 1);
-            g->enabled = en;
+            strncpy(g->ip, f[0], sizeof(g->ip) - 1);
+            strncpy(g->sku, (f[1] && f[1][0]) ? f[1] : "Govee", sizeof(g->sku) - 1);
+            if (nf >= 3 && f[2]) g->enabled = atoi(f[2]) ? 1 : 0;
+            if (nf >= 4 && f[3] && f[3][0]) strncpy(g->id, f[3], sizeof(g->id) - 1);
+            if (nf >= 5 && f[4] && f[4][0]) {
+                int r = atoi(f[4]);
+                g->role = (r >= 0 && r <= 3) ? r : GOVEE_ROLE_AUTO;
+            }
+            if (nf >= 6 && f[5] && f[5][0]) strncpy(g->alias, f[5], sizeof(g->alias) - 1);
             g->power_on = -1;
         }
     }
@@ -122,15 +132,18 @@ static inline int lights_save_cfg(const lights_cfg_t *cfg) {
     fprintf(f, "govee_enable=%d\n", cfg->govee_enable ? 1 : 0);
     fprintf(f, "fft_curve=%d\n", cfg->fft_curve ? 1 : 0);
     fprintf(f, "auto_usb=%d\n", cfg->auto_usb ? 1 : 0);
+    fprintf(f, "ambient_bg=%d\n", cfg->ambient_bg ? 1 : 0);
     for (int i = 0; i < cfg->govee_count && i < MAX_GOVEE_DEVS; i++) {
-        if (cfg->govee[i].id[0]) {
+        const govee_dev_t *g = &cfg->govee[i];
+        if (g->alias[0] || g->role != GOVEE_ROLE_AUTO) {
+            fprintf(f, "govee=%s|%s|%d|%s|%d|%s\n",
+                    g->ip, g->sku, g->enabled ? 1 : 0, g->id, g->role, g->alias);
+        } else if (g->id[0]) {
             fprintf(f, "govee=%s|%s|%d|%s\n",
-                    cfg->govee[i].ip, cfg->govee[i].sku,
-                    cfg->govee[i].enabled ? 1 : 0, cfg->govee[i].id);
+                    g->ip, g->sku, g->enabled ? 1 : 0, g->id);
         } else {
             fprintf(f, "govee=%s|%s|%d\n",
-                    cfg->govee[i].ip, cfg->govee[i].sku,
-                    cfg->govee[i].enabled ? 1 : 0);
+                    g->ip, g->sku, g->enabled ? 1 : 0);
         }
     }
     if (fclose(f) != 0) {
@@ -533,14 +546,27 @@ static inline void govee_sync_if_on_gen(const lights_cfg_t *cfg_in,
     int tx = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (tx < 0) { govee_lock_release(lfd); return; }
 
+    uint8_t cblend[3] = {
+        (uint8_t)(((unsigned)c1[0] + (unsigned)c2[0]) / 2u),
+        (uint8_t)(((unsigned)c1[1] + (unsigned)c2[1]) / 2u),
+        (uint8_t)(((unsigned)c1[2] + (unsigned)c2[2]) / 2u)
+    };
     int on_idx = 0;
     for (int i = 0; i < sub.govee_count; i++) {
         if (sub.govee[i].power_on != 1) continue; // STRICT: never touch OFF/unreachable lights!
         const uint8_t *col = c1;
-        if (latest.knob_mode != KNOB_MODE_PRIMARY && (on_idx % 2) == 1) {
+        int role = sub.govee[i].role;
+        if (role == GOVEE_ROLE_PRIMARY) {
+            col = c1;
+        } else if (role == GOVEE_ROLE_ACCENT) {
             col = c2;
+        } else if (role == GOVEE_ROLE_BLEND) {
+            col = cblend;
+        } else {
+            if (latest.knob_mode != KNOB_MODE_PRIMARY && (on_idx % 2) == 1)
+                col = c2;
+            on_idx++;
         }
-        on_idx++;
 
         char msg[160];
         snprintf(msg, sizeof(msg),

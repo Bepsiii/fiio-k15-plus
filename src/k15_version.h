@@ -2,6 +2,6 @@
 #ifndef K15_VERSION_H
 #define K15_VERSION_H
 
-#define K15_PLUS_VERSION "1.2.0"
+#define K15_PLUS_VERSION "1.3.0"
 
 #endif // K15_VERSION_H
