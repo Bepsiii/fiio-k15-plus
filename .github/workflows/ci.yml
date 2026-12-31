@@ -35,10 +35,14 @@ jobs:
             bash -n "$f"
           done
 
-      - name: Privacy guard (no personal LAN IPs, MACs, keys, or creds)
+      - name: Privacy guard (no committed keys, creds, or local device config)
         run: |
-          if git grep -nE 'BEGIN RSA PRIVATE KEY|auth_data|credentials\.json' -- ':!.github/*' ':!README.md' ':!SECURITY.md' ':!docs/*' ':!scripts/*' ':!deploy.*'; then
-            echo "Potential secret reference found"
+          if git ls-files | grep -qE '(^|/)(credentials\.json|lights\.conf|\.adbkey)$'; then
+            echo "Sensitive runtime/config file is tracked in Git"
+            exit 1
+          fi
+          if git grep -nE 'BEGIN RSA PRIVATE KEY|auth_data' -- ':!.github/*' ':!.gitignore'; then
+            echo "Potential secret content found"
             exit 1
           fi
 
