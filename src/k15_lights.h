@@ -49,6 +49,7 @@ typedef struct {
     int knob_enable;
     int knob_mode;
     int govee_enable;
+    int fft_curve;
     int govee_count;
     govee_dev_t govee[MAX_GOVEE_DEVS];
 } lights_cfg_t;
@@ -79,6 +80,7 @@ static inline int lights_load_cfg(lights_cfg_t *cfg) {
             int m = atoi(v);
             cfg->knob_mode = (m >= 0 && m <= 2) ? m : KNOB_MODE_COMBINED;
         } else if (strcmp(k, "govee_enable") == 0) cfg->govee_enable = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "fft_curve") == 0) cfg->fft_curve = atoi(v) ? 1 : 0;
         else if (strcmp(k, "govee") == 0 && cfg->govee_count < MAX_GOVEE_DEVS) {
             // Format: ip|sku|enabled[|device_id]
             char *p1 = strchr(v, '|');
@@ -115,6 +117,7 @@ static inline int lights_save_cfg(const lights_cfg_t *cfg) {
     fprintf(f, "knob_enable=%d\n", cfg->knob_enable ? 1 : 0);
     fprintf(f, "knob_mode=%d\n", cfg->knob_mode);
     fprintf(f, "govee_enable=%d\n", cfg->govee_enable ? 1 : 0);
+    fprintf(f, "fft_curve=%d\n", cfg->fft_curve ? 1 : 0);
     for (int i = 0; i < cfg->govee_count && i < MAX_GOVEE_DEVS; i++) {
         if (cfg->govee[i].id[0]) {
             fprintf(f, "govee=%s|%s|%d|%s\n",

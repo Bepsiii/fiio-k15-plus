@@ -122,6 +122,7 @@ static int lights_mode = 0;
 static int usb_mode = 0;       // 1 = showing USB PC Now Playing screen
 static int lights_return_usb = 0;
 static int lights_scanning = 0;
+static int lights_govee_page = 0;
 static int g_scan_pipe_fd = -1;
 static pid_t g_scan_pid = -1;
 static int cur_input_mode = 7; // 1 = USB DAC, 7 = Streaming
@@ -154,10 +155,22 @@ static uint64_t g_vol_until_ms = 0;
 static int g_vol_dirty = 0;
 static int g_ui_dirty = 1;
 
-// Optimistic seek hold so progress thumb snaps immediately without bouncing before SMTC replies
+// Optimistic seek hold + live drag-to-seek preview state
 static uint64_t g_seek_hold_until_ms = 0;
 static uint64_t g_seek_set_ms = 0;
 static uint32_t g_seek_target_ms = 0;
+static int g_seek_dragging = 0;
+static uint32_t g_seek_drag_ms = 0;
+
+// Cached alpha strip for smooth low-CPU scrolling marquee on overflowing USB track titles
+#define MARQ_MAX_W 2048
+#define MARQ_H     54
+#define MARQ_VIEW  336
+#define MARQ_GAP   64
+static uint8_t g_marq_strip[MARQ_H * MARQ_MAX_W];
+static char g_marq_text[256] = "";
+static int g_marq_w = 0;
+static uint64_t g_marq_start_ms = 0;
 
 static uint32_t canvas[SCR_W * SCR_H];
 static uint32_t bg_cache[SCR_W * SCR_H];
@@ -659,16 +672,49 @@ static void free_font(font_t *f) {
     f->ok = 0;
 }
 
+// Decode one UTF-8 codepoint and advance pointer; invalid bytes map to U+FFFD
+static int utf8_next(const char **ps) {
+    const unsigned char *s = (const unsigned char *)*ps;
+    if (!*s) return 0;
+    unsigned char c0 = s[0];
+    if (c0 < 0x80) {
+        *ps += 1;
+        return c0;
+    }
+    if ((c0 & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+        int cp = ((c0 & 0x1F) << 6) | (s[1] & 0x3F);
+        *ps += 2;
+        return (cp >= 0x80) ? cp : 0xFFFD;
+    }
+    if ((c0 & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        int cp = ((c0 & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        *ps += 3;
+        return (cp >= 0x800) ? cp : 0xFFFD;
+    }
+    if ((c0 & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 &&
+        (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+        int cp = ((c0 & 0x07) << 18) | ((s[1] & 0x3F) << 12) |
+                 ((s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+        *ps += 4;
+        return (cp >= 0x10000 && cp <= 0x10FFFF) ? cp : 0xFFFD;
+    }
+    *ps += 1;
+    return 0xFFFD;
+}
+
 static int measure_text(const font_t *f, float px_h, const char *s) {
     if (!f->ok || !s) return 0;
     float scale = stbtt_ScaleForPixelHeight(&f->info, px_h);
     float x = 0.0f;
-    for (int prev = 0; *s; prev = (unsigned char)*s++) {
-        int cp = (unsigned char)*s;
+    int prev = 0;
+    const char *p = s;
+    while (*p) {
+        int cp = utf8_next(&p);
         if (prev) x += stbtt_GetCodepointKernAdvance(&f->info, prev, cp) * scale;
         int adv = 0, lsb = 0;
         stbtt_GetCodepointHMetrics(&f->info, cp, &adv, &lsb);
         x += adv * scale;
+        prev = cp;
     }
     return (int)(x + 0.5f);
 }
@@ -681,8 +727,10 @@ static void draw_text(uint32_t *buf, const font_t *f, float px_h, int x, int y_t
     stbtt_GetFontVMetrics(&f->info, &asc, &desc, &gap);
     int baseline = y_top + (int)(asc * scale);
     float cx = (float)x;
-    for (int prev = 0; *s; prev = (unsigned char)*s++) {
-        int cp = (unsigned char)*s;
+    int prev = 0;
+    const char *p = s;
+    while (*p) {
+        int cp = utf8_next(&p);
         if (prev) cx += stbtt_GetCodepointKernAdvance(&f->info, prev, cp) * scale;
         int gw = 0, gh = 0, xoff = 0, yoff = 0, adv = 0, lsb = 0;
         stbtt_GetCodepointHMetrics(&f->info, cp, &adv, &lsb);
@@ -697,6 +745,89 @@ static void draw_text(uint32_t *buf, const font_t *f, float px_h, int x, int y_t
             stbtt_FreeBitmap(bmp, NULL);
         }
         cx += adv * scale;
+        prev = cp;
+    }
+}
+
+static void marq_prepare_title(const char *title, uint64_t now) {
+    if (!title) title = "";
+    if (strcmp(title, g_marq_text) == 0) return;
+    strncpy(g_marq_text, title, sizeof(g_marq_text) - 1);
+    g_marq_text[sizeof(g_marq_text) - 1] = '\0';
+    g_marq_start_ms = now;
+    g_marq_w = 0;
+    memset(g_marq_strip, 0, sizeof(g_marq_strip));
+    if (!f_sys.ok || !*title) return;
+
+    const float px_h = 38.0f;
+    float scale = stbtt_ScaleForPixelHeight(&f_sys.info, px_h);
+    int asc = 0, desc = 0, gap = 0;
+    stbtt_GetFontVMetrics(&f_sys.info, &asc, &desc, &gap);
+    int baseline = (int)(asc * scale) + 2;
+    float cx = 0.0f;
+    int prev = 0;
+    const char *p = title;
+    while (*p) {
+        int cp = utf8_next(&p);
+        if (prev) cx += stbtt_GetCodepointKernAdvance(&f_sys.info, prev, cp) * scale;
+        int gw = 0, gh = 0, xoff = 0, yoff = 0, adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&f_sys.info, cp, &adv, &lsb);
+        int xb = (int)(cx + 0.5f);
+        if (xb >= MARQ_MAX_W) break;
+        uint8_t *bmp = stbtt_GetCodepointBitmap(&f_sys.info, scale, scale, cp, &gw, &gh, &xoff, &yoff);
+        if (bmp) {
+            for (int j = 0; j < gh; j++) {
+                int dy = baseline + yoff + j;
+                if ((unsigned)dy >= MARQ_H) continue;
+                for (int i = 0; i < gw; i++) {
+                    int dx = xb + xoff + i;
+                    if ((unsigned)dx >= MARQ_MAX_W) continue;
+                    uint8_t a = bmp[j * gw + i];
+                    if (a > g_marq_strip[dy * MARQ_MAX_W + dx])
+                        g_marq_strip[dy * MARQ_MAX_W + dx] = a;
+                }
+            }
+            stbtt_FreeBitmap(bmp, NULL);
+        }
+        cx += adv * scale;
+        prev = cp;
+    }
+    int tw = (int)(cx + 0.5f);
+    if (tw > MARQ_MAX_W) tw = MARQ_MAX_W;
+    g_marq_w = tw;
+}
+
+static int marq_calc_offset(uint64_t now, int playing, int *is_moving) {
+    if (is_moving) *is_moving = 0;
+    if (g_marq_w <= MARQ_VIEW || !playing) return 0;
+    uint64_t cycle_w = (uint64_t)(g_marq_w + MARQ_GAP);
+    uint64_t scroll_ms = (cycle_w * 1000ULL) / 32ULL; // 32 px/s smooth scroll
+    uint64_t period_ms = 2000ULL + scroll_ms;         // 2 s initial pause at start
+    uint64_t elapsed = (now >= g_marq_start_ms) ? (now - g_marq_start_ms) : 0;
+    uint64_t phase = elapsed % period_ms;
+    if (phase < 2000ULL) return 0;
+    if (is_moving) *is_moving = 1;
+    return (int)(((phase - 2000ULL) * 32ULL) / 1000ULL % cycle_w);
+}
+
+static void draw_marq_title(uint32_t *buf, int x, int y, uint32_t col, int off) {
+    int cycle_w = g_marq_w + MARQ_GAP;
+    int scrolling = (g_marq_w > MARQ_VIEW);
+    for (int dy = 0; dy < MARQ_H; dy++) {
+        int py = y - 2 + dy;
+        if ((unsigned)py >= SCR_H) continue;
+        const uint8_t *srow = g_marq_strip + dy * MARQ_MAX_W;
+        for (int dx = 0; dx < MARQ_VIEW; dx++) {
+            int sx = scrolling ? ((off + dx) % cycle_w) : dx;
+            if (sx >= g_marq_w) continue;
+            int a = srow[sx];
+            if (a == 0) continue;
+            if (scrolling) {
+                if (off > 0 && dx < 14) a = (a * dx) / 14;
+                else if (dx >= MARQ_VIEW - 14) a = (a * (MARQ_VIEW - 1 - dx)) / 14;
+            }
+            if (a > 0) put_px(buf, x + dx, py, col, a);
+        }
     }
 }
 
@@ -1098,6 +1229,14 @@ static void render_lights_ui(void) {
 
     // ================= RIGHT COLUMN: GOVEE LIGHTS (x=536..992) =================
     draw_text(canvas, &f_sys, 24.0f, 536, 106, "Govee (if lit)", col_txt, 250);
+    if (g_lcfg.govee_count > 4) {
+        if (lights_govee_page > 1) lights_govee_page = 0;
+        fill_rrect(canvas, 842, 104, 68, 32, 16, surf, 255);
+        draw_centered_text(canvas, 18.0f, 842, 104, 68, 32,
+                           lights_govee_page == 0 ? "1 / 2" : "2 / 2", acc, 250);
+    } else {
+        lights_govee_page = 0;
+    }
     draw_fiio_switch(canvas, 922, 104, 70, 32, g_lcfg.govee_enable, acc, track, knob_c);
 
     if (g_lcfg.govee_count == 0) {
@@ -1139,10 +1278,14 @@ static void render_lights_ui(void) {
             draw_text(canvas, &f_sys, 18.0f, gx + gw - 14 - iw, gy + 41, tail_ip, col_sub, 230);
         }
     } else {
-        int show = g_lcfg.govee_count > 4 ? 4 : g_lcfg.govee_count;
-        for (int i = 0; i < show; i++) {
-            int gx = 536 + (i % 2) * 234;
-            int gy = 152 + (i / 2) * 38;
+        int start_i = lights_govee_page * 4;
+        if (start_i >= g_lcfg.govee_count) { lights_govee_page = 0; start_i = 0; }
+        int rem = g_lcfg.govee_count - start_i;
+        int show = rem > 4 ? 4 : rem;
+        for (int k = 0; k < show; k++) {
+            int i = start_i + k;
+            int gx = 536 + (k % 2) * 234;
+            int gy = 152 + (k / 2) * 38;
             int gw = 222, gh = 33;
             const govee_dev_t *g = &g_lcfg.govee[i];
             int sel = g->enabled && g_lcfg.govee_enable;
@@ -1295,27 +1438,40 @@ static void enter_lights_ui(void) {
     fb_present(canvas);
 }
 
+// Linear UTF-8-aware ellipsis clipping (no O(N^2) re-measurement, never splits multibyte chars)
 static void draw_text_clipped(uint32_t *buf, float px_h, int x, int y, int max_w,
                               const char *s, uint32_t col, int a) {
-    if (!s || !*s) return;
+    if (!f_sys.ok || !s || !*s) return;
     if (measure_text(&f_sys, px_h, s) <= max_w) {
         draw_text(buf, &f_sys, px_h, x, y, s, col, a);
         return;
     }
-    char tmp[260];
-    strncpy(tmp, s, sizeof(tmp) - 4);
-    tmp[sizeof(tmp) - 4] = '\0';
-    size_t len = strlen(tmp);
-    while (len > 1) {
-        tmp[len] = '\0';
-        char buf2[264];
-        snprintf(buf2, sizeof(buf2), "%s...", tmp);
-        if (measure_text(&f_sys, px_h, buf2) <= max_w) {
-            draw_text(buf, &f_sys, px_h, x, y, buf2, col, a);
-            return;
-        }
-        len--;
+    int ell_w = measure_text(&f_sys, px_h, "...");
+    float limit = (float)(max_w - ell_w);
+    if (limit < 0.0f) limit = 0.0f;
+    float scale = stbtt_ScaleForPixelHeight(&f_sys.info, px_h);
+    float cx = 0.0f;
+    int prev = 0;
+    const char *p = s;
+    const char *cut = s;
+    while (*p) {
+        const char *before = p;
+        int cp = utf8_next(&p);
+        float kern = prev ? stbtt_GetCodepointKernAdvance(&f_sys.info, prev, cp) * scale : 0.0f;
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&f_sys.info, cp, &adv, &lsb);
+        float nx = cx + kern + adv * scale;
+        if (nx > limit) { cut = before; break; }
+        cx = nx;
+        cut = p;
+        prev = cp;
     }
+    size_t n = (size_t)(cut - s);
+    char out[264];
+    if (n > sizeof(out) - 4) n = sizeof(out) - 4;
+    memcpy(out, s, n);
+    memcpy(out + n, "...", 4);
+    draw_text(buf, &f_sys, px_h, x, y, out, col, a);
 }
 
 // Pixel-faithful stock-FiiO Now Playing screen for USB DAC mode (mirrors stock Streaming screen.png)
@@ -1333,6 +1489,10 @@ static void render_usb_now_playing(uint64_t now) {
     uint32_t icon_col = cur_is_light ? 0x24282Cu : 0xCFD4DAu;
     uint32_t acc      = pal->accent;
 
+    int playing   = (strcmp(g_pc.state, "playing") == 0);
+    int active    = (playing || strcmp(g_pc.state, "paused") == 0);
+    int connected = (strcmp(g_pc.state, "none") != 0);
+
     // 1. Full-bleed edge-to-edge 240x240 album art on the left (x=0..239, y=0..239)
     if (g_usb_art_ok) {
         for (int y = 0; y < USB_ART_SZ; y++) {
@@ -1342,26 +1502,36 @@ static void render_usb_now_playing(uint64_t now) {
         uint32_t ph_bg = cur_is_light ? lerp_rgb(cur_bg, 0x000000u, 0.08f)
                                       : lerp_rgb(cur_bg, 0xFFFFFFu, 0.06f);
         fill_rect(canvas, 0, 0, USB_ART_SZ, USB_ART_SZ, ph_bg, 255);
-        draw_centered_text(canvas, 28.0f, 0, 0, USB_ART_SZ, USB_ART_SZ, "USB DAC", col_dim, 220);
+        draw_circle_ring_aa(canvas, 120.0f, 108.0f, 34.0f, 2.5f, col_dim, 160);
+        draw_circle_ring_aa(canvas, 120.0f, 108.0f, 10.0f, 2.0f, col_dim, 160);
+        draw_centered_text(canvas, 22.0f, 0, 158, USB_ART_SZ, 30, "USB DAC", col_dim, 220);
     }
 
-    int playing = (strcmp(g_pc.state, "playing") == 0);
-    int active  = (playing || strcmp(g_pc.state, "paused") == 0);
-
-    // 2. Center-left metadata column (x=270..566, matches stock screen.png)
+    // 2. Center-left metadata column (x=270..606, smooth cached marquee on overflowing title)
     const char *title = (active && g_pc.title[0]) ? g_pc.title : "USB DAC";
-    draw_text_clipped(canvas, 38.0f, 270, 62, 336, title, col_txt, 255);
+    marq_prepare_title(title, now);
+    int m_off = marq_calc_offset(now, playing, NULL);
+    draw_marq_title(canvas, 270, 62, col_txt, m_off);
 
     const char *artist = (active && g_pc.artist[0]) ? g_pc.artist
-                       : (active ? "" : "Waiting for PC playback");
+                       : (active ? "" : (connected ? "Waiting for PC playback" : "PC companion offline"));
     draw_text_clipped(canvas, 25.0f, 270, 118, 336, artist, col_sub, 250);
 
-    const char *album = (active && g_pc.album[0]) ? g_pc.album : "Windows PC";
-    draw_text_clipped(canvas, 21.0f, 270, 156, 336, album, col_dim, 240);
+    if (active && g_pc.album[0]) {
+        draw_text_clipped(canvas, 21.0f, 270, 156, 336, g_pc.album, col_dim, 240);
+    } else {
+        uint32_t dot_col = connected ? 0x38D86Cu : 0x767E86u;
+        fill_circle(canvas, 276, 167, 4, dot_col, 235);
+        draw_text_clipped(canvas, 20.0f, 288, 156, 318,
+                          connected ? "Windows PC  ·  Connected" : "Windows PC  ·  Not connected",
+                          col_dim, 235);
+    }
 
-    // 3. Signature FiiO sleek thin progress slider + vertical thumb (x=270..556, y=200)
+    // 3. Signature FiiO thin progress slider + live drag-to-seek preview (x=270..556, y=200)
     uint32_t pos_ms = g_pc.position_ms;
-    if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
+    if (g_seek_dragging) {
+        pos_ms = g_seek_drag_ms;
+    } else if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
         uint64_t adv = (uint64_t)pos_ms + (now - g_pc.at_ms);
         pos_ms = (g_pc.duration_ms > 0 && adv > g_pc.duration_ms) ? g_pc.duration_ms : (uint32_t)adv;
     }
@@ -1372,18 +1542,20 @@ static void render_usb_now_playing(uint64_t now) {
         if (frac < 0.0f) frac = 0.0f;
         if (frac > 1.0f) frac = 1.0f;
         int fw = (int)(frac * (float)bw + 0.5f);
-        if (fw > 0) fill_rect(canvas, bx, by, fw, 4, bar_fill, 255);
-        // Crisp FiiO vertical rectangular thumb (7x14 px)
-        int tx = bx + fw - 3;
+        if (fw > 0) fill_rect(canvas, bx, by, fw, 4, g_seek_dragging ? acc : bar_fill, 255);
+        // Crisp FiiO vertical rectangular thumb (expands & highlights with accent while dragging)
+        int tw = g_seek_dragging ? 9 : 7;
+        int th = g_seek_dragging ? 18 : 14;
+        int tx = bx + fw - (tw / 2);
         if (tx < bx) tx = bx;
-        if (tx > bx + bw - 7) tx = bx + bw - 7;
-        fill_rect(canvas, tx, by - 5, 7, 14, col_txt, 255);
+        if (tx > bx + bw - tw) tx = bx + bw - tw;
+        fill_rect(canvas, tx, by + 2 - (th / 2), tw, th, g_seek_dragging ? acc : col_txt, 255);
 
         char t_cur[16], t_dur[16];
         unsigned cs = pos_ms / 1000, ds = g_pc.duration_ms / 1000;
         snprintf(t_cur, sizeof(t_cur), "%u:%02u", cs / 60, cs % 60);
         snprintf(t_dur, sizeof(t_dur), "%u:%02u", ds / 60, ds % 60);
-        draw_text(canvas, &f_sys, 17.0f, bx, 214, t_cur, col_sub, 240);
+        draw_text(canvas, &f_sys, 17.0f, bx, 214, t_cur, g_seek_dragging ? acc : col_sub, 245);
         int dw = measure_text(&f_sys, 17.0f, t_dur);
         draw_text(canvas, &f_sys, 17.0f, bx + bw - dw, 214, t_dur, col_sub, 240);
     }
@@ -1421,18 +1593,27 @@ static uint64_t fnv_str(uint64_t h, const char *s) {
 static uint64_t hash_usb_ui(uint64_t now, int vol_active) {
     uint64_t h = 14695981039346656037ULL;
     int playing = (strcmp(g_pc.state, "playing") == 0);
+    int active  = (playing || strcmp(g_pc.state, "paused") == 0);
+    const char *title = (active && g_pc.title[0]) ? g_pc.title : "USB DAC";
+    marq_prepare_title(title, now);
+    int m_off = marq_calc_offset(now, playing, NULL);
+
     uint32_t pos_ms = g_pc.position_ms;
-    if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
+    if (g_seek_dragging) {
+        pos_ms = g_seek_drag_ms;
+    } else if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
         uint64_t adv = (uint64_t)pos_ms + (now - g_pc.at_ms);
         pos_ms = (g_pc.duration_ms > 0 && adv > g_pc.duration_ms) ? g_pc.duration_ms : (uint32_t)adv;
     }
-    uint32_t pos_sec = pos_ms / 1000u;
+    uint32_t pos_key = g_seek_dragging ? (pos_ms / 100u) : (pos_ms / 1000u);
     h = fnv_str(h, g_pc.state);
     h = fnv_str(h, g_pc.title);
     h = fnv_str(h, g_pc.artist);
     h = fnv_str(h, g_pc.album);
     h = fnv_bytes(h, &g_pc.duration_ms, sizeof(g_pc.duration_ms));
-    h = fnv_bytes(h, &pos_sec, sizeof(pos_sec));
+    h = fnv_bytes(h, &pos_key, sizeof(pos_key));
+    h = fnv_bytes(h, &m_off, sizeof(m_off));
+    h = fnv_bytes(h, &g_seek_dragging, sizeof(g_seek_dragging));
     h = fnv_bytes(h, &g_usb_art_ok, sizeof(g_usb_art_ok));
     h = fnv_bytes(h, &g_usb_art_ino, sizeof(g_usb_art_ino));
     h = fnv_bytes(h, g_ui_c1, sizeof(g_ui_c1));
@@ -1448,6 +1629,7 @@ static uint64_t hash_lights_ui(int vol_active) {
     h = fnv_bytes(h, g_ui_c1, sizeof(g_ui_c1));
     h = fnv_bytes(h, g_ui_c2, sizeof(g_ui_c2));
     h = fnv_bytes(h, &lights_scanning, sizeof(lights_scanning));
+    h = fnv_bytes(h, &lights_govee_page, sizeof(lights_govee_page));
     h = fnv_bytes(h, &vol_active, sizeof(vol_active));
     if (vol_active) h = fnv_bytes(h, &g_vol_val, sizeof(g_vol_val));
     return h;
@@ -1547,7 +1729,12 @@ static void handle_lights_tap(int x, int y) {
             return;
         }
     }
-    // Right row 1: Govee master toggle switch
+    // Right row 1: 2-page pill (when >4 lights) or Govee master toggle switch
+    if (g_lcfg.govee_count > 4 && in_box(x, y, 836, 96, 80, 48)) {
+        lights_govee_page ^= 1;
+        g_ui_dirty = 1;
+        return;
+    }
     if (in_box(x, y, 528, 94, 474, 52)) {
         g_lcfg.govee_enable ^= 1;
         lights_save_cfg(&g_lcfg);
@@ -1570,10 +1757,14 @@ static void handle_lights_tap(int x, int y) {
             }
         }
     } else if (g_lcfg.govee_count > 2) {
-        int show = g_lcfg.govee_count > 4 ? 4 : g_lcfg.govee_count;
-        for (int i = 0; i < show; i++) {
-            int gx = 536 + (i % 2) * 234;
-            int gy = 152 + (i / 2) * 38;
+        int start_i = lights_govee_page * 4;
+        if (start_i >= g_lcfg.govee_count) start_i = 0;
+        int rem = g_lcfg.govee_count - start_i;
+        int show = rem > 4 ? 4 : rem;
+        for (int k = 0; k < show; k++) {
+            int i = start_i + k;
+            int gx = 536 + (k % 2) * 234;
+            int gy = 152 + (k / 2) * 38;
             if (in_box(x, y, gx, gy, 222, 36)) {
                 g_lcfg.govee[i].enabled ^= 1;
                 if (g_lcfg.govee[i].enabled) g_lcfg.govee_enable = 1;
@@ -1733,6 +1924,7 @@ static void close_spec(int animate) {
     spec_visible = 0;
     lights_mode = 0;
     usb_mode = 0;
+    g_seek_dragging = 0;
 }
 
 static void sample_bands(const float *src, float *dst) {
@@ -1753,6 +1945,8 @@ int main(void) {
     if (fb_init() != 0) return 1;
     if (!load_font_mmap(&f_sys, FIIO_FONT))
         load_font_mmap(&f_sys, FALLBACK_FONT);
+    lights_load_cfg(&g_lcfg);
+    curve_mode = g_lcfg.fft_curve ? 1 : 0;
     build_bg_cache(read_fiio_theme(), 0x1D1E20u);
 
     key_fd   = open(KEY_DEV,   O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -1801,8 +1995,13 @@ int main(void) {
         uint64_t t_pre = mono_ms();
         int poll_ms = 200; // Closed: touch/key wake poll() with 0 ms latency
         if (spec_visible) {
-            if (lights_mode || usb_mode) {
+            if (lights_mode) {
                 poll_ms = prev_vol_active ? 30 : 120;
+            } else if (usb_mode) {
+                int marq_moving = 0;
+                if (strcmp(g_pc.state, "playing") == 0 && g_marq_w > MARQ_VIEW)
+                    marq_calc_offset(t_pre, 1, &marq_moving);
+                poll_ms = (g_seek_dragging || prev_vol_active) ? 25 : (marq_moving ? 40 : 120);
             } else if (fft_silent && !prev_vol_active) {
                 poll_ms = 80;
             } else {
@@ -1864,14 +2063,48 @@ int main(void) {
                             stroke_started = 1;
                             start_x = cur_x = sx;
                             start_y = cur_y = min_y = max_y = sy;
+                            // Start live drag-to-seek when touching the USB progress slider
+                            if (spec_visible && usb_mode && !lights_mode &&
+                                g_pc.duration_ms > 0 &&
+                                (strcmp(g_pc.state, "playing") == 0 || strcmp(g_pc.state, "paused") == 0) &&
+                                in_box(sx, sy, 258, 178, 310, 54)) {
+                                int px = sx < 270 ? 270 : (sx > 556 ? 556 : sx);
+                                g_seek_dragging = 1;
+                                g_seek_drag_ms = (uint32_t)(((double)(px - 270) / 286.0) * (double)g_pc.duration_ms + 0.5);
+                                if (g_seek_drag_ms > g_pc.duration_ms) g_seek_drag_ms = g_pc.duration_ms;
+                                g_ui_dirty = 1;
+                            }
                         } else {
                             cur_x = sx; cur_y = sy;
                             if (sy < min_y) min_y = sy;
                             if (sy > max_y) max_y = sy;
+                            if (g_seek_dragging && g_pc.duration_ms > 0) {
+                                int px = sx < 270 ? 270 : (sx > 556 ? 556 : sx);
+                                uint32_t ms = (uint32_t)(((double)(px - 270) / 286.0) * (double)g_pc.duration_ms + 0.5);
+                                if (ms > g_pc.duration_ms) ms = g_pc.duration_ms;
+                                if (ms != g_seek_drag_ms) {
+                                    g_seek_drag_ms = ms;
+                                    g_ui_dirty = 1;
+                                }
+                            }
                         }
                     } else if (!down && stroke_started) {
                         stroke_started = 0;
                         got_abs = 0;
+                        if (g_seek_dragging) {
+                            g_seek_dragging = 0;
+                            uint32_t target_ms = g_seek_drag_ms;
+                            g_pc.position_ms = target_ms;
+                            g_pc.at_ms = now;
+                            g_seek_target_ms = target_ms;
+                            g_seek_set_ms = now;
+                            g_seek_hold_until_ms = now + 1000;
+                            char scmd[24];
+                            snprintf(scmd, sizeof(scmd), "S%u", target_ms);
+                            send_pc_ctl(scmd);
+                            g_ui_dirty = 1;
+                            continue;
+                        }
                         int dx = cur_x - start_x;
                         int dy = cur_y - start_y;
                         int up_ex = start_y - min_y;
@@ -1952,6 +2185,9 @@ int main(void) {
                                     g_ui_dirty = 0;
                                 } else {
                                     curve_mode ^= 1;
+                                    lights_load_cfg(&g_lcfg);
+                                    g_lcfg.fft_curve = curve_mode;
+                                    lights_save_cfg(&g_lcfg);
                                     g_ui_dirty = 1;
                                 }
                             } else if (ady >= 36 || adx >= 48) {
