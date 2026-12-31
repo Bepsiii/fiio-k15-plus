@@ -38,6 +38,7 @@
 #include "stb_truetype.h"
 #include "k15_fft.h"
 #include "k15_lights.h"
+#include "k15_version.h"
 
 #define PANEL_W 240
 #define PANEL_H 1020
@@ -1934,7 +1935,11 @@ static void sample_bands(const float *src, float *dst) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+        printf("k15-spec %s\n", K15_PLUS_VERSION);
+        return 0;
+    }
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGHUP, SIG_IGN);

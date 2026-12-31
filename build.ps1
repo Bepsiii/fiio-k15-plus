@@ -46,17 +46,18 @@ if (-not $ZigPath) {
 }
 Write-Host "Using Zig: $ZigPath"
 
-# 2. Fetch stb single-header libraries (MIT / Public Domain)
+# 2. Fetch pinned stb single-header libraries (MIT / Public Domain)
+$StbCommit = "21866938dc8288aec83f31bb02e655a0d3847cd7"
 foreach ($hdr in @("stb_image.h", "stb_image_write.h", "stb_truetype.h")) {
     $dst = Join-Path $ThirdParty $hdr
     if (-not (Test-Path $dst)) {
-        Write-Host "Fetching $hdr..."
-        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/nothings/stb/master/$hdr" -OutFile $dst
+        Write-Host "Fetching $hdr (pinned $StbCommit)..."
+        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/nothings/stb/$StbCommit/$hdr" -OutFile $dst
     }
 }
 
 # 3. Cross-compile all 4 MIPS32r2 FP64 NaN-2008 static binaries
-$ZigFlags = @("cc", "-target", "mipsel-linux-musleabihf", "-mcpu=mips32r2+fp64+nan2008+abs2008", "-O2", "-s", "-static", "-I$ThirdParty")
+$ZigFlags = @("cc", "-target", "mipsel-linux-musleabihf", "-mcpu=mips32r2+fp64+nan2008+abs2008", "-O2", "-s", "-static", "-Wall", "-Wextra", "-Wno-unused-function", "-I$ThirdParty", "-I$(Join-Path $Root 'src')")
 $Targets = @(
     @{ Name = "k15-spotctl";    Src = "src\k15-spotctl.c";    Libs = @() },
     @{ Name = "k15-spotbridge"; Src = "src\k15-spotbridge.c"; Libs = @("-lm") },

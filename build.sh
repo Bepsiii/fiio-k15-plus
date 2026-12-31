@@ -14,16 +14,17 @@ mkdir -p "$OUT" "$TP" "$DL"
 command -v zig >/dev/null || { echo "Error: 'zig' not found in PATH (https://ziglang.org/download/)" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "Error: 'python3' not found in PATH" >&2; exit 1; }
 
-# 1. Fetch stb single-header libraries (MIT / Public Domain)
+# 1. Fetch pinned stb single-header libraries (MIT / Public Domain)
+STB_COMMIT="21866938dc8288aec83f31bb02e655a0d3847cd7"
 for hdr in stb_image.h stb_image_write.h stb_truetype.h; do
     if [ ! -f "$TP/$hdr" ]; then
-        echo "Fetching $hdr..."
-        curl -fsSL "https://raw.githubusercontent.com/nothings/stb/master/$hdr" -o "$TP/$hdr"
+        echo "Fetching $hdr (pinned $STB_COMMIT)..."
+        curl -fsSL "https://raw.githubusercontent.com/nothings/stb/$STB_COMMIT/$hdr" -o "$TP/$hdr"
     fi
 done
 
 # 2. Cross-compile all 4 MIPS32r2 FP64 NaN-2008 static binaries
-ZIG_FLAGS=(cc -target mipsel-linux-musleabihf -mcpu=mips32r2+fp64+nan2008+abs2008 -O2 -s -static "-I$TP")
+ZIG_FLAGS=(cc -target mipsel-linux-musleabihf -mcpu=mips32r2+fp64+nan2008+abs2008 -O2 -s -static -Wall -Wextra -Wno-unused-function "-I$TP" "-I$ROOT/src")
 echo "Building k15-spotctl..."
 zig "${ZIG_FLAGS[@]}" -o "$OUT/k15-spotctl"    "$ROOT/src/k15-spotctl.c"
 echo "Building k15-spotbridge..."

@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "k15_fft.h"
+#include "k15_version.h"
 
 #define FRAME_BYTES     6          // 2 channels * 3 bytes (S24_3LE)
 #define FFT_N           1024       // 43.07 Hz bin spacing @ 44.1 kHz
@@ -226,6 +227,10 @@ static float rms_to_db(double sum_sq, uint64_t count) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+        printf("k15-vumeter %s\n", K15_PLUS_VERSION);
+        return 0;
+    }
     if (argc < 2) {
         fprintf(stderr, "usage: %s <aplay> [args...]\n", argv[0]);
         return 2;

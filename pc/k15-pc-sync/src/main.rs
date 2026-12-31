@@ -718,6 +718,10 @@ fn main() {
                 fft_port = args[i + 1].parse().unwrap_or(15443);
                 i += 2;
             }
+            "--version" | "-V" => {
+                println!("k15-pc-sync {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             _ => i += 1,
         }
     }
@@ -959,5 +963,60 @@ fn main() {
             let _ = h.join();
         }
         thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clean_field() {
+        assert_eq!(clean_field("  Song | Name\r\n "), "Song   Name");
+        assert_eq!(clean_field("Beyoncé — 坂本龍一"), "Beyoncé — 坂本龍一");
+    }
+
+    #[test]
+    fn test_fnv1a_changes_on_byte_flip() {
+        let a = fnv1a_64(b"cover-a");
+        let b = fnv1a_64(b"cover-b");
+        assert_ne!(a, b);
+        assert_eq!(a, fnv1a_64(b"cover-a"));
+    }
+
+    #[test]
+    fn test_read_line_bounded_discards_overlong() {
+        let data = format!("CMD p\n{}\nFFT 1\n", "A".repeat(1024));
+        let mut br = BufReader::new(Cursor::new(data.as_bytes()));
+        let mut line = String::new();
+        assert!(read_line_bounded(&mut br, &mut line, 512).unwrap() > 0);
+        assert_eq!(line.trim(), "CMD p");
+        assert!(read_line_bounded(&mut br, &mut line, 512).unwrap() > 0);
+        assert!(line.is_empty()); // overlong line discarded cleanly
+        assert!(read_line_bounded(&mut br, &mut line, 512).unwrap() > 0);
+        assert_eq!(line.trim(), "FFT 1");
+    }
+
+    #[test]
+    fn test_stereo_packed_fft_channel_isolation() {
+        // Left-only pure sine wave at bin 16 (~750 Hz @ 48 kHz); Right = digital silence
+        let mut re = [0.0f32; NFFT];
+        let mut im = [0.0f32; NFFT];
+        let k_tone = 16usize;
+        for i in 0..NFFT {
+            let w = 0.5 * (1.0 - (2.0 * PI * (i as f32) / ((NFFT - 1) as f32)).cos());
+            re[i] = (2.0 * PI * (k_tone as f32) * (i as f32) / (NFFT as f32)).sin() * w;
+            im[i] = 0.0;
+        }
+        fft_radix2(&mut re, &mut im);
+        let nk = NFFT - k_tone;
+        let lr = 0.5 * (re[k_tone] + re[nk]);
+        let li = 0.5 * (im[k_tone] - im[nk]);
+        let rr = 0.5 * (im[k_tone] + im[nk]);
+        let ri = 0.5 * (re[nk] - re[k_tone]);
+        let pwr_l = lr * lr + li * li;
+        let pwr_r = rr * rr + ri * ri;
+        assert!(pwr_l > 1000.0);
+        assert!(pwr_r < pwr_l * 1e-6); // > 60 dB stereo isolation
     }
 }

@@ -38,6 +38,7 @@
 #include "stb_image_write.h"
 #include "k15_fft.h"
 #include "k15_lights.h"
+#include "k15_version.h"
 
 #define STATE_PATH   "/tmp/k15-spotify.state"
 #define COVER_SRC    "/tmp/k15-spotify.state.jpg"
@@ -1043,7 +1044,11 @@ static void pc_drain_socket(uint64_t now) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+        printf("k15-spotbridge %s\n", K15_PLUS_VERSION);
+        return 0;
+    }
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGHUP, SIG_IGN);

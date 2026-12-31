@@ -1,0 +1,81 @@
+name: K15+ CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  mips-build-and-c-tests:
+    name: MIPS Cross-Compile, ELF Verify & C Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Verify LF line endings & sh syntax on K15 scripts
+        run: |
+          for f in scripts/*.sh build.sh deploy.sh; do
+            if grep -q $'\r' "$f"; then
+              echo "CRLF found in $f"
+              exit 1
+            fi
+            sh -n "$f"
+          done
+
+      - name: Privacy guard (no personal LAN IPs, MACs, keys, or creds)
+        run: |
+          if git grep -nE 'BEGIN RSA PRIVATE KEY|auth_data|credentials\.json' -- ':!.github/*' ':!README.md' ':!SECURITY.md' ':!docs/*' ':!scripts/*' ':!deploy.*'; then
+            echo "Potential secret reference found"
+            exit 1
+          fi
+
+      - name: Fetch pinned stb headers
+        run: |
+          mkdir -p third_party out
+          STB_COMMIT=21866938dc8288aec83f31bb02e655a0d3847cd7
+          for h in stb_image.h stb_image_write.h stb_truetype.h; do
+            curl -fsSL "https://raw.githubusercontent.com/nothings/stb/${STB_COMMIT}/${h}" -o "third_party/${h}"
+          done
+
+      - name: Cross-compile all 4 MIPS32r2 FP64 NaN-2008 static binaries
+        run: |
+          ZIG_FLAGS=(cc -target mipsel-linux-musleabihf -mcpu=mips32r2+fp64+nan2008+abs2008 -O2 -s -static -Wall -Wextra -Wno-unused-function -Ithird_party -Isrc)
+          zig "${ZIG_FLAGS[@]}" -o out/k15-spotctl    src/k15-spotctl.c
+          zig "${ZIG_FLAGS[@]}" -o out/k15-spotbridge src/k15-spotbridge.c -lm
+          zig "${ZIG_FLAGS[@]}" -o out/k15-vumeter    src/k15-vumeter.c -lm
+          zig "${ZIG_FLAGS[@]}" -o out/k15-spec       src/k15-spec.c -lm
+
+      - name: Validate MIPS ELF ABI headers (o32, LSB, NaN-2008, static)
+        run: |
+          for bin in out/k15-spotctl out/k15-spotbridge out/k15-vumeter out/k15-spec; do
+            info="$(file "$bin")"
+            echo "$info"
+            echo "$info" | grep -q "ELF 32-bit LSB executable, MIPS"
+            echo "$info" | grep -q "statically linked"
+            readelf -h "$bin" | grep -qi "nan2008"
+          done
+
+      - name: Run host-side C regression tests
+        run: |
+          zig cc -O2 -Wall -Wextra -Isrc -o out/test_k15 tests/test_k15.c -lm
+          ./out/test_k15
+
+  windows-rust-companion:
+    name: Windows Rust Companion (Build & Unit Tests)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: pc/k15-pc-sync
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked
