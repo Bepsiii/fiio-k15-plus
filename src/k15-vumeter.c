@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "k15_common.h"
 #include "k15_fft.h"
 #include "k15_version.h"
 
@@ -211,9 +212,7 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
 }
 
 static inline int32_t read_s24le(const uint8_t *p) {
-    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
-    if (v & 0x00800000u) v |= 0xFF000000u;
-    return (int32_t)v;
+    return k15_read_s24le(p);
 }
 
 static float rms_to_db(double sum_sq, uint64_t count) {
@@ -301,7 +300,15 @@ int main(int argc, char **argv) {
         uint64_t now = mono_ms();
         if (now - last_spec_check >= 100) {
             last_spec_check = now;
+            int prev_spec = spec_enabled;
             spec_enabled = (access(SPEC_ON_FLAG, F_OK) == 0);
+            if (spec_enabled && !prev_spec) {
+                // Fresh FFT session: clear stale audio ring history from any prior session
+                memset(ring_l, 0, sizeof(ring_l));
+                memset(ring_r, 0, sizeof(ring_r));
+                ring_pos = 0;
+                fft_hop_frames = 0;
+            }
         }
 
         const float inv_fs = 1.0f / 8388608.0f;

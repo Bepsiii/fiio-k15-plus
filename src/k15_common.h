@@ -1,0 +1,128 @@
+// k15_common.h: Shared portable helpers used by both K15+ daemons and host regression tests.
+// Keeps production logic single-sourced with zero OS-specific dependencies.
+
+#ifndef K15_COMMON_H
+#define K15_COMMON_H
+
+#include <ctype.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Defined-behavior 24-bit signed little-endian PCM decoder (zero UB on negative shift)
+static inline int32_t k15_read_s24le(const uint8_t *p) {
+    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+    if (v & 0x00800000u) v |= 0xFF000000u;
+    return (int32_t)v;
+}
+
+// 64-bit FNV-1a byte hash
+static inline uint64_t k15_fnv1a_64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// Strict allowlist for PC USB companion commands forwarded over TCP :15442
+static inline int k15_is_valid_pc_cmd(const char *cmd) {
+    if (!cmd || !*cmd) return 0;
+    if ((cmd[0] == 'p' || cmd[0] == 'n' || cmd[0] == 'b') && cmd[1] == '\0') return 1;
+    if (cmd[0] == 'S' && isdigit((unsigned char)cmd[1])) {
+        size_t digits = 0;
+        for (const char *p = cmd + 1; *p; p++) {
+            if (!isdigit((unsigned char)*p) || ++digits > 10) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// Decode one UTF-8 codepoint (rejecting overlongs, out-of-range, and UTF-16 surrogates)
+static inline int k15_utf8_next(const char **ps) {
+    const unsigned char *s = (const unsigned char *)*ps;
+    if (!*s) return 0;
+    unsigned char c0 = s[0];
+    if (c0 < 0x80) {
+        *ps += 1;
+        return c0;
+    }
+    if ((c0 & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+        int cp = ((c0 & 0x1F) << 6) | (s[1] & 0x3F);
+        *ps += 2;
+        return (cp >= 0x80) ? cp : 0xFFFD;
+    }
+    if ((c0 & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        int cp = ((c0 & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        *ps += 3;
+        return (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) ? cp : 0xFFFD;
+    }
+    if ((c0 & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 &&
+        (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+        int cp = ((c0 & 0x07) << 18) | ((s[1] & 0x3F) << 12) |
+                 ((s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+        *ps += 4;
+        return (cp >= 0x10000 && cp <= 0x10FFFF) ? cp : 0xFFFD;
+    }
+    *ps += 1;
+    return 0xFFFD;
+}
+
+// Copy a UTF-8 string into dst without ever splitting a multibyte codepoint at the boundary
+static inline void k15_utf8_copy_trunc(char *dst, size_t dst_sz, const char *src) {
+    if (!dst || dst_sz == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t out = 0;
+    const char *p = src;
+    while (*p) {
+        const char *before = p;
+        (void)k15_utf8_next(&p);
+        size_t clen = (size_t)(p - before);
+        if (out + clen >= dst_sz) break;
+        memcpy(dst + out, before, clen);
+        out += clen;
+    }
+    dst[out] = '\0';
+}
+
+// Lightweight JSON extractors for Govee LAN UDP responses
+static inline int k15_json_extract_str(const char *json, const char *key, char *out, size_t out_sz) {
+    if (!json || !key || !out || out_sz == 0) return -1;
+    char pat[48];
+    int n = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (n <= 0 || (size_t)n >= sizeof(pat)) return -1;
+    const char *p = strstr(json, pat);
+    if (!p) return -1;
+    p = strchr(p + n, ':');
+    if (!p) return -1;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return -1;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < out_sz) out[i++] = *p++;
+    out[i] = '\0';
+    return (i > 0) ? 0 : -1;
+}
+
+static inline int k15_json_extract_int(const char *json, const char *key, int *out) {
+    if (!json || !key || !out) return -1;
+    char pat[48];
+    int n = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (n <= 0 || (size_t)n >= sizeof(pat)) return -1;
+    const char *p = strstr(json, pat);
+    if (!p) return -1;
+    p = strchr(p + n, ':');
+    if (!p) return -1;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '-' && (*p < '0' || *p > '9')) return -1;
+    *out = atoi(p);
+    return 0;
+}
+
+#endif // K15_COMMON_H

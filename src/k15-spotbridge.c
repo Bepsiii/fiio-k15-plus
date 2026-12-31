@@ -36,6 +36,7 @@
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
+#include "k15_common.h"
 #include "k15_fft.h"
 #include "k15_lights.h"
 #include "k15_version.h"
@@ -43,7 +44,7 @@
 #define STATE_PATH   "/tmp/k15-spotify.state"
 #define COVER_SRC    "/tmp/k15-spotify.state.jpg"
 #define COVER_DST    "/usr/data/fiio/cover.jpg"
-#define COVER_TMP    "/usr/data/fiio/cover.jpg.tmp"
+#define COVER_TMP    "/usr/data/spotify/cover.jpg.tmp"
 #define SOCK_PATH    "/tmp/k15-spotify.sock"
 #define UI_LOG_PATH       "/usr/data/fiio/log/fiio_ui.log"
 #define IR_DEV            "/dev/input/event0"
@@ -400,12 +401,23 @@ static int g_govee_pending = 0;
 static uint8_t g_govee_pend_c1[3];
 static uint8_t g_govee_pend_c2[3];
 
+static void cancel_govee_sync(void) {
+    g_govee_pending = 0;
+    govee_gen_bump();
+}
+
 static void request_govee_sync(const lights_cfg_t *cfg, const uint8_t c1[3], const uint8_t c2[3]) {
-    if (!cfg->govee_enable || cfg->govee_count <= 0) return;
+    if (!cfg->govee_enable || cfg->govee_count <= 0) {
+        cancel_govee_sync();
+        return;
+    }
     int any = 0;
     for (int i = 0; i < cfg->govee_count; i++)
         if (cfg->govee[i].enabled) { any = 1; break; }
-    if (!any) return;
+    if (!any) {
+        cancel_govee_sync();
+        return;
+    }
 
     // Bump shared generation so any in-flight worker won't apply stale track colors
     uint32_t gen = govee_gen_bump();
@@ -420,6 +432,8 @@ static void request_govee_sync(const lights_cfg_t *cfg, const uint8_t c1[3], con
     g_govee_pending = 0;
     pid_t pid = fork();
     if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
         govee_sync_if_on_gen(cfg, c1, c2, gen);
         _exit(0);
     } else if (pid > 0) {
@@ -440,16 +454,10 @@ static void pump_govee_sync(const lights_cfg_t *cfg) {
     }
 }
 
-static uint64_t fnv1a_64_bytes(const uint8_t *buf, size_t len) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= buf[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 static uint64_t g_last_spot_cover_hash = 0;
+static ino_t    g_last_dst_ino = 0;
+static off_t    g_last_dst_size = -1;
+static time_t   g_last_dst_mtime = 0;
 
 static int check_image_bounds(const uint8_t *buf, size_t len, int max_dim, int max_pixels) {
     if (!buf || len == 0 || len > 4 * 1024 * 1024) return 0;
@@ -473,10 +481,12 @@ static int transcode_cover_baseline(const char *src, const char *tmp, const char
     fclose(fp);
     if ((off_t)got != sb.st_size) { free(raw); return -1; }
 
-    // Skip redundant JPEG re-encode & UBIFS write when identical cover is already on disk
-    uint64_t chash = fnv1a_64_bytes(raw, got);
-    if (chash != 0 && chash == g_last_spot_cover_hash &&
-        g_spot_colors_valid && access(dst, F_OK) == 0) {
+    // Skip redundant JPEG re-encode & UBIFS write ONLY when destination identity is unchanged
+    uint64_t chash = k15_fnv1a_64(raw, got);
+    struct stat dsb;
+    if (chash != 0 && chash == g_last_spot_cover_hash && g_spot_colors_valid &&
+        stat(dst, &dsb) == 0 && dsb.st_ino == g_last_dst_ino &&
+        dsb.st_size == g_last_dst_size && dsb.st_mtime == g_last_dst_mtime) {
         free(raw);
         return 0;
     }
@@ -532,6 +542,13 @@ static int transcode_cover_baseline(const char *src, const char *tmp, const char
         return -1;
     }
     g_last_spot_cover_hash = chash;
+    if (stat(dst, &dsb) == 0) {
+        g_last_dst_ino = dsb.st_ino;
+        g_last_dst_size = dsb.st_size;
+        g_last_dst_mtime = dsb.st_mtime;
+    } else {
+        g_last_dst_size = -1;
+    }
     return 0;
 }
 
@@ -542,6 +559,7 @@ static int push_cover(int has_cover) {
         return -1;
     } else {
         g_last_spot_cover_hash = 0;
+        g_last_dst_size = -1;
         unlink(COVER_DST);
         return mq_send_str("/ui", "aa05000C0000");
     }
@@ -738,6 +756,7 @@ static void pc_clear_state(void) {
     memset(&g_pc_st, 0, sizeof(g_pc_st));
     strcpy(g_pc_st.state, "none");
     unlink(PC_COVER_PATH);
+    cancel_govee_sync();
     if (g_pc_colors_valid) {
         g_pc_colors_valid = 0;
         g_pc_colors_dirty = 1;
@@ -801,21 +820,8 @@ static int pc_send_raw(const char *line) {
     return pc_tx_enqueue(line, strlen(line));
 }
 
-static int is_valid_pc_cmd(const char *cmd) {
-    if (!cmd || !*cmd) return 0;
-    if ((cmd[0] == 'p' || cmd[0] == 'n' || cmd[0] == 'b') && cmd[1] == '\0') return 1;
-    if (cmd[0] == 'S' && isdigit((unsigned char)cmd[1])) {
-        size_t digits = 0;
-        for (const char *p = cmd + 1; *p; p++) {
-            if (!isdigit((unsigned char)*p) || ++digits > 10) return 0;
-        }
-        return 1;
-    }
-    return 0;
-}
-
 static int pc_send_cmd(const char *cmd) {
-    if (g_pc_fd < 0 || !is_valid_pc_cmd(cmd)) return -1;
+    if (g_pc_fd < 0 || !k15_is_valid_pc_cmd(cmd)) return -1;
     char out[32];
     int n = snprintf(out, sizeof(out), "CMD %s\n", cmd);
     if (n <= 0 || (size_t)n >= sizeof(out)) return -1;
@@ -932,9 +938,9 @@ static void pc_handle_line(char *line, uint64_t now) {
         g_pc_st.duration_ms = (uint32_t)dur;
         g_pc_st.position_ms = (uint32_t)pos;
         g_pc_st.at_ms = now;
-        strncpy(g_pc_st.title,  f2, sizeof(g_pc_st.title) - 1);  g_pc_st.title[sizeof(g_pc_st.title) - 1] = '\0';
-        strncpy(g_pc_st.artist, f3, sizeof(g_pc_st.artist) - 1); g_pc_st.artist[sizeof(g_pc_st.artist) - 1] = '\0';
-        strncpy(g_pc_st.album,  f4, sizeof(g_pc_st.album) - 1);  g_pc_st.album[sizeof(g_pc_st.album) - 1] = '\0';
+        k15_utf8_copy_trunc(g_pc_st.title,  sizeof(g_pc_st.title),  f2);
+        k15_utf8_copy_trunc(g_pc_st.artist, sizeof(g_pc_st.artist), f3);
+        k15_utf8_copy_trunc(g_pc_st.album,  sizeof(g_pc_st.album),  f4);
         pc_write_state_file();
     } else if (strncmp(line, "COVER ", 6) == 0) {
         char *end = NULL;
@@ -943,6 +949,7 @@ static void pc_handle_line(char *line, uint64_t now) {
         if (n == 0) {
             g_pc_st.cover = 0;
             unlink(PC_COVER_PATH);
+            cancel_govee_sync();
             if (g_pc_colors_valid) {
                 g_pc_colors_valid = 0;
                 g_pc_colors_dirty = 1;
@@ -1120,6 +1127,9 @@ int main(int argc, char **argv) {
 
     time_t last_cover_mtime = 0;
     char last_cover_track[128] = "";
+    time_t cover_fail_mtime = 0;
+    off_t  cover_fail_size = -1;
+    int    cover_fail_count = 0;
 
     uint32_t last_ir_code = 0;
     uint64_t last_ir_ms = 0;
@@ -1260,22 +1270,33 @@ int main(int argc, char **argv) {
             } else if (input_mode != prev_input_mode) {
                 want_led_refresh = 1;
                 if (input_mode == 1 && pc_active) want_govee_refresh = 1;
+                else cancel_govee_sync();
             }
             if (rgb_level != prev_rgb_level && knobs_showing_art) {
                 want_led_refresh = 1;
             }
         }
 
-        // 3b. Poll lights.conf mtime/inode every 200 ms (live updates from K15 Lights UI)
+        // 3b. Poll lights.conf mtime/inode every 200 ms (ignore unrelated fft_curve-only edits!)
         if (now - last_lcfg_poll >= 200) {
             last_lcfg_poll = now;
             struct stat sb;
             if (stat(LIGHTS_CFG_PATH, &sb) == 0 && (sb.st_mtime != lcfg_mtime || sb.st_ino != lcfg_ino)) {
                 lcfg_mtime = sb.st_mtime;
                 lcfg_ino = sb.st_ino;
+                lights_cfg_t prev_lcfg = lcfg;
                 lights_load_cfg(&lcfg);
-                want_led_refresh = 1;
-                want_govee_refresh = 1;
+                int knob_changed = (lcfg.knob_enable != prev_lcfg.knob_enable ||
+                                    lcfg.knob_mode != prev_lcfg.knob_mode);
+                int govee_changed = (lcfg.govee_enable != prev_lcfg.govee_enable ||
+                                     lcfg.knob_mode != prev_lcfg.knob_mode ||
+                                     lcfg.govee_count != prev_lcfg.govee_count ||
+                                     memcmp(lcfg.govee, prev_lcfg.govee, sizeof(lcfg.govee)) != 0);
+                if (knob_changed) want_led_refresh = 1;
+                if (govee_changed) {
+                    if (!lcfg.govee_enable) cancel_govee_sync();
+                    else want_govee_refresh = 1;
+                }
             }
         }
 
@@ -1398,14 +1419,26 @@ int main(int argc, char **argv) {
             } else if (cover_due_ms != 0 && now >= cover_due_ms && active) {
                 struct stat csb;
                 if (st.cover && stat(COVER_SRC, &csb) == 0) {
+                    if (csb.st_mtime != cover_fail_mtime || csb.st_size != cover_fail_size) {
+                        cover_fail_mtime = csb.st_mtime;
+                        cover_fail_size = csb.st_size;
+                        cover_fail_count = 0;
+                    }
                     if (push_cover(1) == 0) {
                         cover_due_ms = 0;
+                        cover_fail_count = 0;
                         last_cover_mtime = csb.st_mtime;
                         strncpy(last_cover_track, st.track, sizeof(last_cover_track) - 1);
                         last_cover_track[sizeof(last_cover_track) - 1] = '\0';
                         last_ui_push_ms = now;
+                    } else if (++cover_fail_count <= 2) {
+                        cover_due_ms = now + 350;
                     } else {
-                        cover_due_ms = now + 300;
+                        // Give up on unchanged invalid cover until source file changes
+                        cover_due_ms = 0;
+                        last_cover_mtime = csb.st_mtime;
+                        strncpy(last_cover_track, st.track, sizeof(last_cover_track) - 1);
+                        last_cover_track[sizeof(last_cover_track) - 1] = '\0';
                     }
                 } else {
                     cover_due_ms = 0;
@@ -1413,10 +1446,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        // 6. Periodic 1-second progress tick while playing on Streaming input
+        // 6. Periodic 1-second progress tick while playing on Streaming input (never blocked by cover retry!)
         if (input_mode == 7 && ui_showing_spotify &&
             strcmp(st.state, "playing") == 0 &&
-            meta_due_ms == 0 && prog_due_ms == 0 && cover_due_ms == 0 &&
+            meta_due_ms == 0 && prog_due_ms == 0 &&
             (now - last_prog_push) >= 900 && (now - last_ui_push_ms) >= 250) {
             uint32_t p = current_pos_ms(&st, now);
             uint32_t sec = p / 1000;
@@ -1463,9 +1496,13 @@ int main(int argc, char **argv) {
                 knobs_showing_art = 0;
             }
         }
-        if (want_govee_refresh && act_c1) {
-            lights_write_colors(act_c1, act_c2);
-            request_govee_sync(&lcfg, act_c1, act_c2);
+        if (want_govee_refresh) {
+            if (act_c1) {
+                lights_write_colors(act_c1, act_c2);
+                request_govee_sync(&lcfg, act_c1, act_c2);
+            } else {
+                cancel_govee_sync();
+            }
         }
         pump_govee_sync(&lcfg);
 

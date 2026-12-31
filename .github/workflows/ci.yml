@@ -62,14 +62,17 @@ jobs:
           zig "${ZIG_FLAGS[@]}" -o out/k15-vumeter    src/k15-vumeter.c -lm
           zig "${ZIG_FLAGS[@]}" -o out/k15-spec       src/k15-spec.c -lm
 
-      - name: Validate MIPS ELF ABI headers (o32, LSB, NaN-2008, static)
+      - name: Validate MIPS ELF ABI headers (o32, MIPS32r2, LSB, NaN-2008, static)
         run: |
           for bin in out/k15-spotctl out/k15-spotbridge out/k15-vumeter out/k15-spec; do
             info="$(file "$bin")"
             echo "$info"
             echo "$info" | grep -q "ELF 32-bit LSB executable, MIPS"
             echo "$info" | grep -q "statically linked"
-            readelf -h "$bin" | grep -qi "nan2008"
+            hdr="$(readelf -h "$bin")"
+            echo "$hdr" | grep -qi "mips32r2"
+            echo "$hdr" | grep -qi "o32"
+            echo "$hdr" | grep -qi "nan2008"
           done
 
       - name: Run host-side C regression tests

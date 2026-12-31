@@ -8,6 +8,38 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+const WAKE_SESSION: u32 = 1 << 0;
+const WAKE_MEDIA: u32 = 1 << 1;
+const WAKE_PLAYBACK: u32 = 1 << 2;
+const WAKE_TIMELINE: u32 = 1 << 3;
+const WAKE_SEEK: u32 = 1 << 4;
+
+struct ComGuard {
+    inited: bool,
+}
+
+impl ComGuard {
+    fn new() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self { inited: hr.is_ok() }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.inited {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct RunningGuard(Arc<AtomicBool>);
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
@@ -123,9 +155,8 @@ fn fft_radix2(re: &mut [f32; NFFT], im: &mut [f32; NFFT]) {
 }
 
 fn fft_worker(running: Arc<AtomicBool>, host: String, port: u16) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _running_guard = RunningGuard(running.clone());
+    let _com = ComGuard::new();
 
     let mut hann = [0.0f32; NFFT];
     for (i, h) in hann.iter_mut().enumerate() {
@@ -141,22 +172,27 @@ fn fft_worker(running: Arc<AtomicBool>, host: String, port: u16) {
 
     let udp = match UdpSocket::bind("0.0.0.0:0") {
         Ok(u) => u,
-        Err(_) => {
-            unsafe { CoUninitialize() };
-            return;
-        }
+        Err(_) => return,
     };
     let dest = format!("{}:{}", host, port);
 
     while running.load(Ordering::Relaxed) {
-        let ok = unsafe { run_wasapi_session(&running, &udp, &dest, &hann, &mut ring_l, &mut ring_r, &mut re, &mut im, &mut pkt) };
+        let ok = unsafe {
+            run_wasapi_session(
+                &running,
+                &udp,
+                &dest,
+                &hann,
+                &mut ring_l,
+                &mut ring_r,
+                &mut re,
+                &mut im,
+                &mut pkt,
+            )
+        };
         if !ok && running.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(350));
         }
-    }
-
-    unsafe {
-        CoUninitialize();
     }
 }
 
@@ -277,7 +313,10 @@ unsafe fn run_wasapi_session(
     while running.load(Ordering::Relaxed) {
         let mut next_pkt = match capture.GetNextPacketSize() {
             Ok(n) => n,
-            Err(_) => break,
+            Err(_) => {
+                let _ = client.Stop();
+                return false;
+            }
         };
         while next_pkt > 0 && running.load(Ordering::Relaxed) {
             let mut data_ptr = std::ptr::null_mut();
@@ -346,7 +385,10 @@ unsafe fn run_wasapi_session(
                     wr = (wr + 1) & (NFFT - 1);
                 }
             }
-            let _ = capture.ReleaseBuffer(frames);
+            if capture.ReleaseBuffer(frames).is_err() {
+                let _ = client.Stop();
+                return false;
+            }
             next_pkt = match capture.GetNextPacketSize() {
                 Ok(n) => n,
                 Err(_) => {
@@ -603,25 +645,25 @@ struct SessionHooks {
 }
 
 impl SessionHooks {
-    fn attach(sess: SmtcSession, wake: &Arc<(Mutex<bool>, Condvar)>) -> Self {
+    fn attach(sess: SmtcSession, wake: &Arc<(Mutex<u32>, Condvar)>) -> Self {
         let w1 = wake.clone();
         let media_tok = sess
             .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                signal_wake(&w1);
+                signal_wake(&w1, WAKE_MEDIA);
                 Ok(())
             }))
             .ok();
         let w2 = wake.clone();
         let pb_tok = sess
             .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                signal_wake(&w2);
+                signal_wake(&w2, WAKE_PLAYBACK);
                 Ok(())
             }))
             .ok();
         let w3 = wake.clone();
         let tl_tok = sess
             .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                signal_wake(&w3);
+                signal_wake(&w3, WAKE_TIMELINE);
                 Ok(())
             }))
             .ok();
@@ -648,20 +690,34 @@ impl Drop for SessionHooks {
     }
 }
 
-fn read_line_bounded<R: BufRead>(reader: &mut R, out: &mut String, max_bytes: usize) -> std::io::Result<usize> {
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
     out.clear();
     let mut limited = reader.take(max_bytes as u64);
     let n = limited.read_line(out)?;
     if n == max_bytes && !out.ends_with('\n') {
-        // Discard remainder of overlong line until '\n'
-        let mut discard = Vec::new();
-        let _ = reader.read_until(b'\n', &mut discard);
+        // Allocation-free bounded discard until newline
+        loop {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = buf.len();
+            reader.consume(len);
+        }
         out.clear();
     }
     Ok(n)
 }
 
-fn handle_cmd(mgr: &SmtcManager, cmd: &str, force_meta: &Arc<AtomicBool>) {
+fn handle_cmd(mgr: &SmtcManager, cmd: &str, wake: &Arc<(Mutex<u32>, Condvar)>) {
     if let Some(sess) = best_session(mgr) {
         let c = cmd.trim();
         if let Some(ms_str) = c.strip_prefix('S') {
@@ -670,30 +726,32 @@ fn handle_cmd(mgr: &SmtcManager, cmd: &str, force_meta: &Arc<AtomicBool>) {
                 let _ = sess
                     .TryChangePlaybackPositionAsync(ticks)
                     .and_then(|op| op.get());
-                // Brief pause so the media app updates its timeline before we resend authoritative META
-                thread::sleep(Duration::from_millis(120));
-                force_meta.store(true, Ordering::SeqCst);
+                // Signal main loop to schedule a non-blocking post-seek META verification
+                signal_wake(wake, WAKE_SEEK);
             }
             return;
         }
         match c {
             "p" => {
                 let _ = sess.TryTogglePlayPauseAsync().and_then(|op| op.get());
+                signal_wake(wake, WAKE_PLAYBACK);
             }
             "n" => {
                 let _ = sess.TrySkipNextAsync().and_then(|op| op.get());
+                signal_wake(wake, WAKE_MEDIA);
             }
             "b" => {
                 let _ = sess.TrySkipPreviousAsync().and_then(|op| op.get());
+                signal_wake(wake, WAKE_MEDIA);
             }
             _ => {}
         }
     }
 }
 
-fn signal_wake(wake: &Arc<(Mutex<bool>, Condvar)>) {
+fn signal_wake(wake: &Arc<(Mutex<u32>, Condvar)>, flags: u32) {
     let (lock, cv) = &**wake;
-    *lock.lock().unwrap() = true;
+    *lock.lock().unwrap() |= flags;
     cv.notify_all();
 }
 
@@ -729,9 +787,7 @@ fn main() {
         return;
     }
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = ComGuard::new();
 
     let mgr = loop {
         match SmtcManager::RequestAsync().and_then(|op| op.get()) {
@@ -740,23 +796,22 @@ fn main() {
         }
     };
 
-    // Event-driven wakeup flag (0% idle CPU!)
-    let wake = Arc::new((Mutex::new(true), Condvar::new()));
+    // Event-scoped wakeup bitmask (0% idle CPU, avoids re-reading thumbnails on timeline ticks!)
+    let wake = Arc::new((Mutex::new(WAKE_SESSION | WAKE_MEDIA), Condvar::new()));
     {
         let w1 = wake.clone();
         let _ = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            signal_wake(&w1);
+            signal_wake(&w1, WAKE_SESSION | WAKE_MEDIA);
             Ok(())
         }));
         let w2 = wake.clone();
         let _ = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            signal_wake(&w2);
+            signal_wake(&w2, WAKE_SESSION | WAKE_MEDIA);
             Ok(())
         }));
     }
 
     let fft = Arc::new(WasapiFft::new());
-    let force_meta_sync = Arc::new(AtomicBool::new(false));
     let mut hooked: Option<SessionHooks> = None;
     let addr = format!("{}:{}", host, port);
 
@@ -777,14 +832,10 @@ fn main() {
         let rx_host = host.clone();
         let rx_wake = wake.clone();
         let rx_mgr = mgr.clone();
-        let rx_force = force_meta_sync.clone();
 
         let reader_handle = stream.try_clone().ok().map(|rs| {
             thread::spawn(move || {
-                // Proper per-thread COM initialization for WinRT SMTC command calls
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let _com = ComGuard::new();
                 let mut br = BufReader::new(rs);
                 let mut line = String::new();
                 while rx_alive.load(Ordering::Relaxed) {
@@ -793,8 +844,7 @@ fn main() {
                         Ok(_) => {
                             let s = line.trim();
                             if let Some(cmd) = s.strip_prefix("CMD ") {
-                                handle_cmd(&rx_mgr, cmd, &rx_force);
-                                signal_wake(&rx_wake);
+                                handle_cmd(&rx_mgr, cmd, &rx_wake);
                             } else if s == "FFT 1" {
                                 rx_fft.start(rx_host.clone(), fft_port);
                             } else if s == "FFT 0" {
@@ -805,27 +855,50 @@ fn main() {
                 }
                 rx_alive.store(false, Ordering::SeqCst);
                 rx_fft.stop();
-                signal_wake(&rx_wake);
-                unsafe {
-                    CoUninitialize();
-                }
+                signal_wake(&rx_wake, WAKE_SESSION);
             })
         });
 
         let mut last_state = String::new();
         let mut last_meta_key = String::new();
         let mut last_track_key = String::new();
+        let mut last_title = String::new();
+        let mut last_artist = String::new();
+        let mut last_album = String::new();
         let mut last_thumb_hash: u64 = 0;
         let mut track_changed_at = Instant::now();
+        let mut art_retry_stage: usize = 0;
+        let mut next_art_check: Option<Instant> = None;
+        let mut seek_verify_at: Option<Instant> = None;
         let mut cover_cleared = true;
         let mut last_pos_ms: i64 = -1;
         let mut last_pos_at = Instant::now();
         let mut last_ping = Instant::now();
 
-        // Force initial sync on connect
-        signal_wake(&wake);
+        // Force full initial sync on connect
+        signal_wake(&wake, WAKE_SESSION | WAKE_MEDIA | WAKE_PLAYBACK | WAKE_TIMELINE);
 
         while alive.load(Ordering::Relaxed) {
+            let flags = {
+                let (lock, _) = &*wake;
+                let mut g = lock.lock().unwrap();
+                let f = *g;
+                *g = 0;
+                f
+            };
+            if (flags & WAKE_SEEK) != 0 {
+                seek_verify_at = Some(Instant::now() + Duration::from_millis(150));
+            }
+            let seek_due = seek_verify_at
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(false);
+            if seek_due {
+                seek_verify_at = None;
+            }
+            let art_retry_due = next_art_check
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(false);
+
             if let Some(sess) = best_session(&mgr) {
                 let same_session = hooked.as_ref().map(|h| h.sess == sess).unwrap_or(false);
                 if !same_session {
@@ -861,52 +934,73 @@ fn main() {
                     }
                 }
 
-                if let Ok(props) = sess.TryGetMediaPropertiesAsync().and_then(|op| op.get()) {
-                    let title = clean_field(&props.Title().map(|s| s.to_string_lossy()).unwrap_or_default());
-                    let artist = clean_field(&props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default());
-                    let album = clean_field(&props.AlbumTitle().map(|s| s.to_string_lossy()).unwrap_or_default());
+                // Fetch SMTC media properties ONLY on media/session events, new session, or delayed Chrome art retry
+                let want_props = !same_session
+                    || last_meta_key.is_empty()
+                    || (flags & (WAKE_MEDIA | WAKE_SESSION)) != 0
+                    || art_retry_due;
+                let mut fetched_props = None;
+                if want_props {
+                    if let Ok(props) = sess.TryGetMediaPropertiesAsync().and_then(|op| op.get()) {
+                        last_title = clean_field(&props.Title().map(|s| s.to_string_lossy()).unwrap_or_default());
+                        last_artist = clean_field(&props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default());
+                        last_album = clean_field(&props.AlbumTitle().map(|s| s.to_string_lossy()).unwrap_or_default());
+                        fetched_props = Some(props);
+                    }
+                }
 
-                    let track_key = format!("{}|{}|{}", title, artist, album);
-                    let meta_key = format!("{}|{}", dur_ms, track_key);
+                let track_key = format!("{}|{}|{}", last_title, last_artist, last_album);
+                let meta_key = format!("{}|{}", dur_ms, track_key);
 
-                    let mut pos_jumped = false;
-                    if last_pos_ms >= 0 {
-                        if st_str == "playing" {
-                            let expected = last_pos_ms + last_pos_at.elapsed().as_millis() as i64;
-                            if (pos_ms - expected).abs() > 2500 {
-                                pos_jumped = true;
-                            }
-                        } else if (pos_ms - last_pos_ms).abs() > 500 {
+                let mut pos_jumped = false;
+                if last_pos_ms >= 0 {
+                    if st_str == "playing" {
+                        let expected = last_pos_ms + last_pos_at.elapsed().as_millis() as i64;
+                        if (pos_ms - expected).abs() > 2500 {
                             pos_jumped = true;
                         }
+                    } else if (pos_ms - last_pos_ms).abs() > 500 {
+                        pos_jumped = true;
                     }
+                }
 
-                    let forced = force_meta_sync.swap(false, Ordering::SeqCst);
-                    if forced || meta_key != last_meta_key || pos_jumped || st_str != last_state {
-                        let line = format!("META {}|{}|{}|{}|{}", dur_ms, pos_ms, title, artist, album);
-                        if send_line(&mut stream, &line).is_err() {
-                            break;
-                        }
-                        last_meta_key = meta_key;
-                        last_pos_ms = pos_ms;
-                        last_pos_at = Instant::now();
+                if seek_due || meta_key != last_meta_key || pos_jumped || st_str != last_state {
+                    let line = format!(
+                        "META {}|{}|{}|{}|{}",
+                        dur_ms, pos_ms, last_title, last_artist, last_album
+                    );
+                    if send_line(&mut stream, &line).is_err() {
+                        break;
                     }
+                    last_meta_key = meta_key;
+                    last_pos_ms = pos_ms;
+                    last_pos_at = Instant::now();
+                }
 
-                    if st_str != last_state {
-                        if send_line(&mut stream, &format!("STATE {}", st_str)).is_err() {
-                            break;
-                        }
-                        last_state = st_str.to_string();
+                if st_str != last_state {
+                    if send_line(&mut stream, &format!("STATE {}", st_str)).is_err() {
+                        break;
                     }
+                    last_state = st_str.to_string();
+                }
 
-                    if track_key != last_track_key {
-                        last_track_key = track_key;
-                        track_changed_at = Instant::now();
-                    }
+                let track_changed = track_key != last_track_key;
+                if track_changed {
+                    last_track_key = track_key;
+                    track_changed_at = Instant::now();
+                    art_retry_stage = 0;
+                    // Delayed retries catch late-arriving Chrome/YouTube thumbnails without constant polling!
+                    next_art_check = Some(Instant::now() + Duration::from_millis(250));
+                } else if art_retry_due {
+                    const RETRY_MS: [u64; 4] = [250, 750, 1500, 3000];
+                    art_retry_stage += 1;
+                    next_art_check = RETRY_MS
+                        .get(art_retry_stage)
+                        .map(|&ms| track_changed_at + Duration::from_millis(ms));
+                }
 
-                    // Always check thumbnail content hash so late-arriving Chrome/YouTube
-                    // artwork updates immediately even after Title was already sent!
-                    if !title.is_empty() {
+                if let Some(props) = fetched_props {
+                    if !last_title.is_empty() {
                         if let Some(raw) = props.Thumbnail().ok().and_then(|t| read_thumb_bytes(&t)) {
                             let h = fnv1a_64(&raw);
                             if h != last_thumb_hash {
@@ -921,7 +1015,9 @@ fn main() {
                                     cover_cleared = false;
                                 }
                             }
-                        } else if !cover_cleared && track_changed_at.elapsed() >= Duration::from_millis(1200) {
+                        } else if !cover_cleared
+                            && track_changed_at.elapsed() >= Duration::from_millis(1200)
+                        {
                             if send_line(&mut stream, "COVER 0").is_err() {
                                 break;
                             }
@@ -936,6 +1032,8 @@ fn main() {
                 }
                 last_state = "stopped".to_string();
                 last_meta_key.clear();
+                last_track_key.clear();
+                next_art_check = None;
                 hooked = None;
             }
 
@@ -946,14 +1044,21 @@ fn main() {
                 last_ping = Instant::now();
             }
 
-            // Sleep until an SMTC event arrives (0% CPU!) or 1.5 s fallback for seek/keepalive
-            let (lock, cv) = &*wake;
-            let mut dirty = lock.lock().unwrap();
-            if !*dirty {
-                let (guard, _) = cv.wait_timeout(dirty, Duration::from_millis(1500)).unwrap();
-                dirty = guard;
+            // Compute exact sleep duration until next scheduled retry, seek verify, or 1.5 s fallback
+            let mut wait_dur = Duration::from_millis(1500);
+            let now_i = Instant::now();
+            if let Some(t) = seek_verify_at {
+                wait_dur = wait_dur.min(t.saturating_duration_since(now_i).max(Duration::from_millis(10)));
             }
-            *dirty = false;
+            if let Some(t) = next_art_check {
+                wait_dur = wait_dur.min(t.saturating_duration_since(now_i).max(Duration::from_millis(20)));
+            }
+
+            let (lock, cv) = &*wake;
+            let guard = lock.lock().unwrap();
+            if *guard == 0 {
+                let _ = cv.wait_timeout(guard, wait_dur).unwrap();
+            }
         }
 
         alive.store(false, Ordering::SeqCst);
