@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use std::f32::consts::PI;
-use std::io::{BufRead, BufReader, Cursor, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as SmtcSession,
     GlobalSystemMediaTransportControlsSessionManager as SmtcManager,
@@ -30,6 +30,23 @@ use windows::Win32::System::Com::{
 const NFFT: usize = 1024;
 const NBANDS: usize = 64;
 const FFT_MAGIC: u32 = 0x4B313553; // "K15S"
+
+// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: 00000003-0000-0010-8000-00aa00389b71
+const GUID_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+// KSDATAFORMAT_SUBTYPE_PCM: 00000001-0000-0010-8000-00aa00389b71
+const GUID_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+
+#[derive(Copy, Clone, PartialEq)]
+enum SampleFmt {
+    Float32,
+    Int32,
+    Int16,
+    Unsupported,
+}
 
 // ---------- Fast On-Demand Windows WASAPI Loopback -> 50 fps Stereo FFT ----------
 
@@ -176,7 +193,32 @@ unsafe fn run_wasapi_session(
     let bps = fmt.wBitsPerSample as usize;
     let block_align = (fmt.nBlockAlign as usize).max(1);
     let sr = (fmt.nSamplesPerSec as f64).max(8000.0);
-    let is_float = fmt.wFormatTag == 3 || (fmt.wFormatTag == 0xFFFE && bps == 32);
+
+    // Inspect WAVEFORMATEXTENSIBLE.SubFormat accurately instead of assuming float for all 32-bit streams
+    let sample_fmt = if fmt.wFormatTag == 3 && bps == 32 {
+        SampleFmt::Float32
+    } else if fmt.wFormatTag == 1 && bps == 16 {
+        SampleFmt::Int16
+    } else if fmt.wFormatTag == 1 && bps == 32 {
+        SampleFmt::Int32
+    } else if fmt.wFormatTag == 0xFFFE && fmt.cbSize >= 22 {
+        let ext_bytes = std::slice::from_raw_parts(
+            (fmt_ptr as *const u8).add(std::mem::size_of::<WAVEFORMATEX>()),
+            22,
+        );
+        let subfmt = &ext_bytes[6..22];
+        if subfmt == GUID_IEEE_FLOAT && bps == 32 {
+            SampleFmt::Float32
+        } else if subfmt == GUID_PCM && bps == 32 {
+            SampleFmt::Int32
+        } else if subfmt == GUID_PCM && bps == 16 {
+            SampleFmt::Int16
+        } else {
+            SampleFmt::Unsupported
+        }
+    } else {
+        SampleFmt::Unsupported
+    };
 
     let init_res = client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
@@ -187,7 +229,7 @@ unsafe fn run_wasapi_session(
         None,
     );
     CoTaskMemFree(Some(fmt_ptr as *const _));
-    if init_res.is_err() {
+    if init_res.is_err() || sample_fmt == SampleFmt::Unsupported {
         return false;
     }
 
@@ -224,6 +266,10 @@ unsafe fn run_wasapi_session(
 
     let mut wr = 0usize;
     let mut last_send = Instant::now();
+    let mut last_audio_at = Instant::now() - Duration::from_secs(1);
+    let mut sent_silence = false;
+    ring_l.fill(0.0);
+    ring_r.fill(0.0);
     let scale = 1.0f32 / (NFFT as f32 * 0.25);
     let scale2 = scale * scale;
 
@@ -240,7 +286,8 @@ unsafe fn run_wasapi_session(
                 .GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None)
                 .is_err()
             {
-                break;
+                let _ = client.Stop();
+                return false;
             }
             if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
                 for _ in 0..frames {
@@ -249,30 +296,49 @@ unsafe fn run_wasapi_session(
                     wr = (wr + 1) & (NFFT - 1);
                 }
             } else {
+                last_audio_at = Instant::now();
+                sent_silence = false;
                 let bytes = (frames as usize) * block_align;
                 let slice = std::slice::from_raw_parts(data_ptr, bytes);
                 for f in 0..(frames as usize) {
                     let off = f * block_align;
-                    let (sl, sr_s) = if is_float && bps == 32 && off + 4 <= bytes {
-                        let l = f32::from_le_bytes(slice[off..off + 4].try_into().unwrap());
-                        let r = if ch > 1 && off + 8 <= bytes {
-                            f32::from_le_bytes(slice[off + 4..off + 8].try_into().unwrap())
-                        } else {
-                            l
-                        };
-                        (l, r)
-                    } else if bps == 16 && off + 2 <= bytes {
-                        let l = i16::from_le_bytes(slice[off..off + 2].try_into().unwrap()) as f32
-                            / 32768.0;
-                        let r = if ch > 1 && off + 4 <= bytes {
-                            i16::from_le_bytes(slice[off + 2..off + 4].try_into().unwrap()) as f32
-                                / 32768.0
-                        } else {
-                            l
-                        };
-                        (l, r)
-                    } else {
-                        (0.0, 0.0)
+                    let (sl, sr_s) = match sample_fmt {
+                        SampleFmt::Float32 if off + 4 <= bytes => {
+                            let l = f32::from_le_bytes(slice[off..off + 4].try_into().unwrap());
+                            let r = if ch > 1 && off + 8 <= bytes {
+                                f32::from_le_bytes(slice[off + 4..off + 8].try_into().unwrap())
+                            } else {
+                                l
+                            };
+                            (l, r)
+                        }
+                        SampleFmt::Int32 if off + 4 <= bytes => {
+                            let l = i32::from_le_bytes(slice[off..off + 4].try_into().unwrap())
+                                as f32
+                                / 2147483648.0;
+                            let r = if ch > 1 && off + 8 <= bytes {
+                                i32::from_le_bytes(slice[off + 4..off + 8].try_into().unwrap())
+                                    as f32
+                                    / 2147483648.0
+                            } else {
+                                l
+                            };
+                            (l, r)
+                        }
+                        SampleFmt::Int16 if off + 2 <= bytes => {
+                            let l = i16::from_le_bytes(slice[off..off + 2].try_into().unwrap())
+                                as f32
+                                / 32768.0;
+                            let r = if ch > 1 && off + 4 <= bytes {
+                                i16::from_le_bytes(slice[off + 2..off + 4].try_into().unwrap())
+                                    as f32
+                                    / 32768.0
+                            } else {
+                                l
+                            };
+                            (l, r)
+                        }
+                        _ => (0.0, 0.0),
                     };
                     ring_l[wr] = sl;
                     ring_r[wr] = sr_s;
@@ -282,12 +348,33 @@ unsafe fn run_wasapi_session(
             let _ = capture.ReleaseBuffer(frames);
             next_pkt = match capture.GetNextPacketSize() {
                 Ok(n) => n,
-                Err(_) => break,
+                Err(_) => {
+                    let _ = client.Stop();
+                    return false;
+                }
             };
         }
 
         if last_send.elapsed() >= Duration::from_millis(20) {
             last_send = Instant::now();
+            // Clear rolling buffer & pause UDP transmission when no audio packets arrive for >= 150 ms
+            if last_audio_at.elapsed() >= Duration::from_millis(150) {
+                if !sent_silence {
+                    ring_l.fill(0.0);
+                    ring_r.fill(0.0);
+                    let floor_bytes = (-72.0f32).to_le_bytes();
+                    for b in 0..NBANDS {
+                        let off_l = 4 + b * 4;
+                        let off_r = 4 + (NBANDS + b) * 4;
+                        pkt[off_l..off_l + 4].copy_from_slice(&floor_bytes);
+                        pkt[off_r..off_r + 4].copy_from_slice(&floor_bytes);
+                    }
+                    let _ = udp.send_to(pkt, dest);
+                    sent_silence = true;
+                }
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
             for i in 0..NFFT {
                 let idx = (wr + i) & (NFFT - 1);
                 re[i] = ring_l[idx] * hann[i];
@@ -313,14 +400,14 @@ unsafe fn run_wasapi_session(
                     }
                 }
                 let db_l = if pl > 1e-12 {
-                    (10.0 * (pl * scale2).log10() + tilt[b]).clamp(-65.0, 0.0)
+                    (10.0 * (pl * scale2).log10() + tilt[b]).clamp(-72.0, 0.0)
                 } else {
-                    -65.0
+                    -72.0
                 };
                 let db_r = if pr > 1e-12 {
-                    (10.0 * (pr * scale2).log10() + tilt[b]).clamp(-65.0, 0.0)
+                    (10.0 * (pr * scale2).log10() + tilt[b]).clamp(-72.0, 0.0)
                 } else {
-                    -65.0
+                    -72.0
                 };
                 let off_l = 4 + b * 4;
                 let off_r = 4 + (NBANDS + b) * 4;
@@ -467,7 +554,74 @@ fn send_line(w: &mut TcpStream, line: &str) -> std::io::Result<()> {
     w.flush()
 }
 
-fn handle_cmd(mgr: &SmtcManager, cmd: &str) {
+// RAII owner for SMTC session event subscriptions (automatically revokes tokens on switch/drop)
+struct SessionHooks {
+    sess: SmtcSession,
+    media_tok: Option<EventRegistrationToken>,
+    pb_tok: Option<EventRegistrationToken>,
+    tl_tok: Option<EventRegistrationToken>,
+}
+
+impl SessionHooks {
+    fn attach(sess: SmtcSession, wake: &Arc<(Mutex<bool>, Condvar)>) -> Self {
+        let w1 = wake.clone();
+        let media_tok = sess
+            .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                signal_wake(&w1);
+                Ok(())
+            }))
+            .ok();
+        let w2 = wake.clone();
+        let pb_tok = sess
+            .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                signal_wake(&w2);
+                Ok(())
+            }))
+            .ok();
+        let w3 = wake.clone();
+        let tl_tok = sess
+            .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                signal_wake(&w3);
+                Ok(())
+            }))
+            .ok();
+        Self {
+            sess,
+            media_tok,
+            pb_tok,
+            tl_tok,
+        }
+    }
+}
+
+impl Drop for SessionHooks {
+    fn drop(&mut self) {
+        if let Some(t) = self.media_tok.take() {
+            let _ = self.sess.RemoveMediaPropertiesChanged(t);
+        }
+        if let Some(t) = self.pb_tok.take() {
+            let _ = self.sess.RemovePlaybackInfoChanged(t);
+        }
+        if let Some(t) = self.tl_tok.take() {
+            let _ = self.sess.RemoveTimelinePropertiesChanged(t);
+        }
+    }
+}
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, out: &mut String, max_bytes: usize) -> std::io::Result<usize> {
+    out.clear();
+    let mut limited = reader.take(max_bytes as u64);
+    let n = limited.read_line(out)?;
+    if n == max_bytes && !out.ends_with('\n') {
+        // Discard remainder of overlong line until '\n'
+        let mut discard = Vec::new();
+        let _ = reader.read_until(b'\n', &mut discard);
+        out.clear();
+    }
+    Ok(n)
+}
+
+fn handle_cmd(mgr: &SmtcManager, cmd: &str, force_meta: &Arc<AtomicBool>) {
     if let Some(sess) = best_session(mgr) {
         let c = cmd.trim();
         if let Some(ms_str) = c.strip_prefix('S') {
@@ -476,6 +630,9 @@ fn handle_cmd(mgr: &SmtcManager, cmd: &str) {
                 let _ = sess
                     .TryChangePlaybackPositionAsync(ticks)
                     .and_then(|op| op.get());
+                // Brief pause so the media app updates its timeline before we resend authoritative META
+                thread::sleep(Duration::from_millis(120));
+                force_meta.store(true, Ordering::SeqCst);
             }
             return;
         }
@@ -555,6 +712,8 @@ fn main() {
     }
 
     let fft = Arc::new(WasapiFft::new());
+    let force_meta_sync = Arc::new(AtomicBool::new(false));
+    let mut hooked: Option<SessionHooks> = None;
     let addr = format!("{}:{}", host, port);
 
     loop {
@@ -574,19 +733,23 @@ fn main() {
         let rx_host = host.clone();
         let rx_wake = wake.clone();
         let rx_mgr = mgr.clone();
+        let rx_force = force_meta_sync.clone();
 
         let reader_handle = stream.try_clone().ok().map(|rs| {
             thread::spawn(move || {
+                // Proper per-thread COM initialization for WinRT SMTC command calls
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
                 let mut br = BufReader::new(rs);
                 let mut line = String::new();
                 while rx_alive.load(Ordering::Relaxed) {
-                    line.clear();
-                    match br.read_line(&mut line) {
+                    match read_line_bounded(&mut br, &mut line, 512) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
                             let s = line.trim();
                             if let Some(cmd) = s.strip_prefix("CMD ") {
-                                handle_cmd(&rx_mgr, cmd);
+                                handle_cmd(&rx_mgr, cmd, &rx_force);
                                 signal_wake(&rx_wake);
                             } else if s == "FFT 1" {
                                 rx_fft.start(rx_host.clone(), fft_port);
@@ -599,6 +762,9 @@ fn main() {
                 rx_alive.store(false, Ordering::SeqCst);
                 rx_fft.stop();
                 signal_wake(&rx_wake);
+                unsafe {
+                    CoUninitialize();
+                }
             })
         });
 
@@ -611,36 +777,15 @@ fn main() {
         let mut last_pos_ms: i64 = -1;
         let mut last_pos_at = Instant::now();
         let mut last_ping = Instant::now();
-        let mut hooked_app = String::new();
-        let mut hooked_sess: Option<SmtcSession> = None;
 
         // Force initial sync on connect
         signal_wake(&wake);
 
         while alive.load(Ordering::Relaxed) {
             if let Some(sess) = best_session(&mgr) {
-                let app_id = sess
-                    .SourceAppUserModelId()
-                    .map(|s| s.to_string_lossy())
-                    .unwrap_or_default();
-                if hooked_sess.is_none() || app_id != hooked_app {
-                    let w1 = wake.clone();
-                    let _ = sess.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                        signal_wake(&w1);
-                        Ok(())
-                    }));
-                    let w2 = wake.clone();
-                    let _ = sess.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                        signal_wake(&w2);
-                        Ok(())
-                    }));
-                    let w3 = wake.clone();
-                    let _ = sess.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                        signal_wake(&w3);
-                        Ok(())
-                    }));
-                    hooked_app = app_id;
-                    hooked_sess = Some(sess.clone());
+                let same_session = hooked.as_ref().map(|h| h.sess == sess).unwrap_or(false);
+                if !same_session {
+                    hooked = Some(SessionHooks::attach(sess.clone(), &wake));
                 }
 
                 let st_str = match sess.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()) {
@@ -692,7 +837,8 @@ fn main() {
                         }
                     }
 
-                    if meta_key != last_meta_key || pos_jumped || st_str != last_state {
+                    let forced = force_meta_sync.swap(false, Ordering::SeqCst);
+                    if forced || meta_key != last_meta_key || pos_jumped || st_str != last_state {
                         let line = format!("META {}|{}|{}|{}|{}", dur_ms, pos_ms, title, artist, album);
                         if send_line(&mut stream, &line).is_err() {
                             break;
@@ -746,7 +892,7 @@ fn main() {
                 }
                 last_state = "stopped".to_string();
                 last_meta_key.clear();
-                hooked_sess = None;
+                hooked = None;
             }
 
             if last_ping.elapsed() >= Duration::from_secs(5) {

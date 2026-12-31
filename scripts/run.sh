@@ -16,10 +16,12 @@ SPECPID=/tmp/k15-spec.pid
 mkdir -p "$SPOTDIR/cache" /tmp/k15-spotify-tmp /tmp/k15-spotify-offline
 
 # Keep credentials.json & volume on /usr/data, but keep offline art/metadata cache in RAM tmpfs
-if [ ! -L "$SPOTDIR/cache/offline" ]; then
+cur_link=$(readlink "$SPOTDIR/cache/offline" 2>/dev/null)
+if [ "$cur_link" != "/tmp/k15-spotify-offline" ]; then
     rm -rf "$SPOTDIR/cache/offline"
-    ln -s /tmp/k15-spotify-offline "$SPOTDIR/cache/offline"
+    ln -s /tmp/k15-spotify-offline "$SPOTDIR/cache/offline" || exit 1
 fi
+[ -L "$SPOTDIR/cache/offline" ] || exit 1
 
 # Start librespot watchdog loop in a detached session (survives adb shell exit)
 setsid /bin/sh -c '
@@ -30,6 +32,7 @@ setsid /bin/sh -c '
         [ "$(date +%Y)" -lt 2025 ] && /etc/init.d/S49ntp restart >/dev/null 2>&1
         rm -rf /tmp/k15-spotify-tmp
         mkdir -p /tmp/k15-spotify-tmp /tmp/k15-spotify-offline
+        [ -L "'"$SPOTDIR"'/cache/offline" ] || { rm -rf "'"$SPOTDIR"'/cache/offline"; ln -s /tmp/k15-spotify-offline "'"$SPOTDIR"'/cache/offline"; }
         [ -f "'"$LOG"'" ] && [ "$(wc -c < "'"$LOG"'")" -gt 65536 ] && tail -n 100 "'"$LOG"'" > "'"$LOG"'.tmp" && mv -f "'"$LOG"'.tmp" "'"$LOG"'"
         nice -n -5 "'"$SPOTDIR"'/librespot" \
             -q \
@@ -61,9 +64,17 @@ echo $! > "$PIDFILE"
 if [ -x "$SPOTDIR/k15-spotbridge" ]; then
     setsid /bin/sh -c '
         trap "" HUP
+        wait=2
         while :; do
+            start=$(date +%s)
+            [ -f "'"$BRLOG"'" ] && [ "$(wc -c < "'"$BRLOG"'")" -gt 65536 ] && tail -n 100 "'"$BRLOG"'" > "'"$BRLOG"'.tmp" && mv -f "'"$BRLOG"'.tmp" "'"$BRLOG"'"
             nice -n 2 "'"$SPOTDIR"'/k15-spotbridge" >> "'"$BRLOG"'" 2>&1
-            sleep 2
+            if [ $(($(date +%s) - start)) -gt 60 ]; then
+                wait=2
+            elif [ $wait -lt 15 ]; then
+                wait=$((wait * 2))
+            fi
+            sleep $wait
         done
     ' </dev/null >/dev/null 2>&1 &
     echo $! > "$BRPID"
@@ -73,9 +84,17 @@ fi
 if [ -x "$SPOTDIR/k15-spec" ]; then
     setsid /bin/sh -c '
         trap "" HUP
+        wait=2
         while :; do
+            start=$(date +%s)
+            [ -f "'"$SPECLOG"'" ] && [ "$(wc -c < "'"$SPECLOG"'")" -gt 65536 ] && tail -n 100 "'"$SPECLOG"'" > "'"$SPECLOG"'.tmp" && mv -f "'"$SPECLOG"'.tmp" "'"$SPECLOG"'"
             nice -n 10 "'"$SPOTDIR"'/k15-spec" >> "'"$SPECLOG"'" 2>&1
-            sleep 2
+            if [ $(($(date +%s) - start)) -gt 60 ]; then
+                wait=2
+            elif [ $wait -lt 15 ]; then
+                wait=$((wait * 2))
+            fi
+            sleep $wait
         done
     ' </dev/null >/dev/null 2>&1 &
     echo $! > "$SPECPID"

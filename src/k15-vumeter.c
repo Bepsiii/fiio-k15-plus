@@ -233,7 +233,9 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
 }
 
 static inline int32_t read_s24le(const uint8_t *p) {
-    return (int32_t)p[0] | ((int32_t)p[1] << 8) | ((int32_t)(int8_t)p[2] << 16);
+    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+    if (v & 0x00800000u) v |= 0xFF000000u;
+    return (int32_t)v;
 }
 
 static float rms_to_db(double sum_sq, uint64_t count) {
@@ -295,10 +297,13 @@ int main(int argc, char **argv) {
     uint64_t last_spec_check = 0;
     int spec_enabled = 0;
 
+    int write_err = 0;
+    int read_err = 0;
     while (!g_stop) {
         ssize_t r = read(STDIN_FILENO, buf + carry, sizeof(buf) - carry);
         if (r < 0) {
             if (errno == EINTR) continue;
+            read_err = 1;
             break;
         }
         if (r == 0) break;
@@ -306,7 +311,10 @@ int main(int argc, char **argv) {
         size_t total = carry + (size_t)r;
         size_t aligned = (total / FRAME_BYTES) * FRAME_BYTES;
 
-        if (aligned > 0 && write_all(out_fd, buf, aligned) != 0) break;
+        if (aligned > 0 && write_all(out_fd, buf, aligned) != 0) {
+            write_err = 1;
+            break;
+        }
 
         uint64_t now = mono_ms();
         if (now - last_spec_check >= 100) {
@@ -384,6 +392,18 @@ int main(int argc, char **argv) {
 
     close(out_fd);
     int status = 0;
-    waitpid(child, &status, 0);
-    return 0;
+    pid_t wr;
+    do {
+        wr = waitpid(child, &status, 0);
+    } while (wr < 0 && errno == EINTR);
+
+    if (g_stop) return 0;
+    if (wr < 0) return 1;
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+        if (code != 0) return code;
+        return (write_err || read_err) ? 1 : 0;
+    }
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return (write_err || read_err) ? 1 : 0;
 }

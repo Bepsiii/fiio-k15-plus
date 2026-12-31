@@ -8,10 +8,12 @@
 //  - Waits 1500 ms before clearing on stopped/none to avoid flicker during track transitions.
 
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <math.h>
 #include <mqueue.h>
 #include <poll.h>
 #include <signal.h>
@@ -45,6 +47,8 @@
 #define IR_DEV            "/dev/input/event0"
 #define OFFLINE_CACHE_DIR "/tmp/k15-spotify-offline"
 #define SPOT_LOG_PATH     "/tmp/k15-spotify.log"
+#define BR_LOG_PATH       "/tmp/k15-spotbridge.log"
+#define SPEC_LOG_PATH     "/tmp/k15-spec.log"
 #define PC_STATE_PATH     "/tmp/k15-pc.state"
 #define PC_STATE_TMP      "/tmp/k15-pc.state.tmp"
 #define PC_COVER_PATH     "/tmp/k15-pc.jpg"
@@ -201,7 +205,7 @@ static uint32_t current_pos_ms(const spot_state_t *st, uint64_t now) {
     return pos;
 }
 
-static void push_media_info(const spot_state_t *st) {
+static int push_media_info(const spot_state_t *st) {
     char e1_title[512], e1_artist[512], e1_album[512];
     char inner[1800], inner_esc[3200], outer[3600], msg[3800];
 
@@ -209,7 +213,7 @@ static void push_media_info(const spot_state_t *st) {
     json_escape(st->artist[0] ? st->artist : "FiiO K15",        e1_artist, sizeof(e1_artist));
     json_escape(st->album,                                      e1_album,  sizeof(e1_album));
 
-    snprintf(inner, sizeof(inner),
+    int in_n = snprintf(inner, sizeof(inner),
         "{\"id\":1,\"pos_id\":1,\"song_name\":\"%s\",\"song_duration_time\":%u,"
         "\"song_file_path\":\"\",\"song_sample_rate\":44100,\"song_encoding_rate\":24,"
         "\"song_bit_rate\":320,\"song_artist_name\":\"%s\",\"song_album_name\":\"%s\","
@@ -217,6 +221,7 @@ static void push_media_info(const spot_state_t *st) {
         "\"is_sacd\":false,\"is_cue\":false,\"is_dsd\":false,\"is_m3u\":false,"
         "\"m3u_file_path\":\"\"}",
         e1_title, st->duration_ms, e1_artist, e1_album);
+    if (in_n <= 0 || (size_t)in_n >= sizeof(inner)) return -1;
 
     json_escape(inner, inner_esc, sizeof(inner_esc));
 
@@ -225,16 +230,18 @@ static void push_media_info(const spot_state_t *st) {
         "{\"song\":\"%s\",\"love\":false,\"playerflag\":1,\"state\":%d,"
         "\"playing_num\":\"1/1\",\"work_mode\":\"ROON\"}",
         inner_esc, fstate);
-    if (n <= 0 || (size_t)n >= sizeof(outer)) return;
+    if (n <= 0 || (size_t)n >= sizeof(outer)) return -1;
 
-    snprintf(msg, sizeof(msg), "a202%04X%s", (unsigned)(n + 8), outer);
-    mq_send_str("/ui", msg);
+    int mn = snprintf(msg, sizeof(msg), "a202%04X%s", (unsigned)(n + 8), outer);
+    if (mn <= 0 || (size_t)mn >= sizeof(msg)) return -1;
+    return mq_send_str("/ui", msg);
 }
 
-static void push_progress(uint32_t pos_ms) {
+static int push_progress(uint32_t pos_ms) {
     char msg[32];
-    snprintf(msg, sizeof(msg), "a1030010%08X", (unsigned)pos_ms);
-    mq_send_str("/ui", msg);
+    int n = snprintf(msg, sizeof(msg), "a1030010%08X", (unsigned)pos_ms);
+    if (n <= 0 || (size_t)n >= sizeof(msg)) return -1;
+    return mq_send_str("/ui", msg);
 }
 
 // Perceptual 2-color vibrant extractor from decoded 240x240 RGB album art
@@ -403,6 +410,15 @@ static void spawn_govee_sync(const lights_cfg_t *cfg, const uint8_t c1[3], const
     }
 }
 
+static int check_image_bounds(const uint8_t *buf, size_t len, int max_dim, int max_pixels) {
+    if (!buf || len == 0 || len > 4 * 1024 * 1024) return 0;
+    int w = 0, h = 0, comp = 0;
+    if (!stbi_info_from_memory(buf, (int)len, &w, &h, &comp)) return 0;
+    if (w <= 0 || h <= 0 || w > max_dim || h > max_dim) return 0;
+    if ((int64_t)w * (int64_t)h > (int64_t)max_pixels) return 0;
+    return 1;
+}
+
 // Decode any JPEG/PNG cover and re-encode as a guaranteed 240x240 Baseline JPEG for LVGL TJpgDec
 static int transcode_cover_baseline(const char *src, const char *tmp, const char *dst) {
     struct stat sb;
@@ -414,7 +430,10 @@ static int transcode_cover_baseline(const char *src, const char *tmp, const char
     if (!raw) { fclose(fp); return -1; }
     size_t got = fread(raw, 1, (size_t)sb.st_size, fp);
     fclose(fp);
-    if ((off_t)got != sb.st_size) { free(raw); return -1; }
+    if ((off_t)got != sb.st_size || !check_image_bounds(raw, got, 2048, 2048 * 2048)) {
+        free(raw);
+        return -1;
+    }
 
     int w = 0, h = 0, ch = 0;
     uint8_t *img = stbi_load_from_memory(raw, (int)got, &w, &h, &ch, 3);
@@ -461,13 +480,14 @@ static int transcode_cover_baseline(const char *src, const char *tmp, const char
     return rename(tmp, dst);
 }
 
-static void push_cover(int has_cover) {
+static int push_cover(int has_cover) {
     if (has_cover) {
         if (transcode_cover_baseline(COVER_SRC, COVER_TMP, COVER_DST) == 0)
-            mq_send_str("/ui", "aa05000C0001");
+            return mq_send_str("/ui", "aa05000C0001");
+        return -1;
     } else {
         unlink(COVER_DST);
-        mq_send_str("/ui", "aa05000C0000");
+        return mq_send_str("/ui", "aa05000C0000");
     }
 }
 
@@ -601,9 +621,12 @@ static void maintenance_tick(void) {
         }
     }
 
-    struct stat lsb;
-    if (stat(SPOT_LOG_PATH, &lsb) == 0 && lsb.st_size > SPOT_LOG_MAX_SZ) {
-        if (truncate(SPOT_LOG_PATH, 0) != 0) { /* ignore */ }
+    static const char *logs[] = { SPOT_LOG_PATH, BR_LOG_PATH, SPEC_LOG_PATH };
+    for (size_t i = 0; i < sizeof(logs) / sizeof(logs[0]); i++) {
+        struct stat lsb;
+        if (stat(logs[i], &lsb) == 0 && lsb.st_size > SPOT_LOG_MAX_SZ) {
+            if (truncate(logs[i], 0) != 0) { /* ignore */ }
+        }
     }
 }
 
@@ -628,20 +651,30 @@ static spot_state_t g_pc_st;
 static uint8_t g_pc_jpg_buf[PC_MAX_COVER];
 static char g_pc_line_buf[1024];
 static size_t g_pc_line_len = 0;
+static int g_pc_line_overflow = 0;
 static size_t g_pc_bin_expect = 0;
 static size_t g_pc_bin_got = 0;
 static uint64_t g_pc_last_rx_ms = 0;
 static int g_pc_fd = -1;
+static uint32_t g_pc_peer_ip = 0;
+
+// Non-blocking outgoing TCP queue so EAGAIN never drops CMD or FFT 1/0
+static char g_pc_tx_buf[512];
+static size_t g_pc_tx_off = 0;
+static size_t g_pc_tx_len = 0;
 
 static void pc_write_state_file(void) {
     FILE *f = fopen(PC_STATE_TMP, "w");
     if (!f) return;
-    fprintf(f, "state=%s\ntitle=%s\nartist=%s\nalbum=%s\nduration=%u\nposition=%u\nat=%llu\ncover=%d\n",
-            g_pc_st.state[0] ? g_pc_st.state : "none",
-            g_pc_st.title, g_pc_st.artist, g_pc_st.album,
-            g_pc_st.duration_ms, g_pc_st.position_ms,
-            (unsigned long long)g_pc_st.at_ms, g_pc_st.cover);
-    fclose(f);
+    int ok = (fprintf(f, "state=%s\ntitle=%s\nartist=%s\nalbum=%s\nduration=%u\nposition=%u\nat=%llu\ncover=%d\n",
+                      g_pc_st.state[0] ? g_pc_st.state : "none",
+                      g_pc_st.title, g_pc_st.artist, g_pc_st.album,
+                      g_pc_st.duration_ms, g_pc_st.position_ms,
+                      (unsigned long long)g_pc_st.at_ms, g_pc_st.cover) > 0);
+    if (fclose(f) != 0 || !ok) {
+        unlink(PC_STATE_TMP);
+        return;
+    }
     rename(PC_STATE_TMP, PC_STATE_PATH);
 }
 
@@ -649,21 +682,88 @@ static void pc_clear_state(void) {
     memset(&g_pc_st, 0, sizeof(g_pc_st));
     strcpy(g_pc_st.state, "none");
     unlink(PC_COVER_PATH);
+    if (g_pc_colors_valid) {
+        g_pc_colors_valid = 0;
+        g_pc_colors_dirty = 1;
+    }
     pc_write_state_file();
 }
 
-static void pc_send_raw(const char *line) {
-    if (g_pc_fd < 0 || !line || !*line) return;
-    if (send(g_pc_fd, line, strlen(line), MSG_NOSIGNAL) < 0) { /* ignore */ }
+static void pc_disconnect(void) {
+    if (g_pc_fd >= 0) {
+        close(g_pc_fd);
+        g_pc_fd = -1;
+    }
+    g_pc_peer_ip = 0;
+    g_pc_line_len = 0;
+    g_pc_line_overflow = 0;
+    g_pc_bin_expect = 0;
+    g_pc_bin_got = 0;
+    g_pc_tx_off = 0;
+    g_pc_tx_len = 0;
+    pc_clear_state();
 }
 
-static void pc_send_cmd(const char *cmd) {
-    if (g_pc_fd < 0 || !cmd || !*cmd) return;
+static void pc_tx_flush(void) {
+    while (g_pc_fd >= 0 && g_pc_tx_off < g_pc_tx_len) {
+        ssize_t w = send(g_pc_fd, g_pc_tx_buf + g_pc_tx_off,
+                         g_pc_tx_len - g_pc_tx_off, MSG_NOSIGNAL);
+        if (w > 0) {
+            g_pc_tx_off += (size_t)w;
+            if (g_pc_tx_off >= g_pc_tx_len) {
+                g_pc_tx_off = 0;
+                g_pc_tx_len = 0;
+            }
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        } else {
+            pc_disconnect();
+            return;
+        }
+    }
+}
+
+static int pc_tx_enqueue(const char *data, size_t len) {
+    if (g_pc_fd < 0 || !data || len == 0 || len > sizeof(g_pc_tx_buf)) return -1;
+    if (g_pc_tx_off > 0 && g_pc_tx_len + len > sizeof(g_pc_tx_buf)) {
+        size_t rem = g_pc_tx_len - g_pc_tx_off;
+        memmove(g_pc_tx_buf, g_pc_tx_buf + g_pc_tx_off, rem);
+        g_pc_tx_off = 0;
+        g_pc_tx_len = rem;
+    }
+    if (g_pc_tx_len + len > sizeof(g_pc_tx_buf)) return -1;
+    memcpy(g_pc_tx_buf + g_pc_tx_len, data, len);
+    g_pc_tx_len += len;
+    pc_tx_flush();
+    return (g_pc_fd >= 0) ? 0 : -1;
+}
+
+static int pc_send_raw(const char *line) {
+    if (!line || !*line) return -1;
+    return pc_tx_enqueue(line, strlen(line));
+}
+
+static int is_valid_pc_cmd(const char *cmd) {
+    if (!cmd || !*cmd) return 0;
+    if ((cmd[0] == 'p' || cmd[0] == 'n' || cmd[0] == 'b') && cmd[1] == '\0') return 1;
+    if (cmd[0] == 'S' && isdigit((unsigned char)cmd[1])) {
+        size_t digits = 0;
+        for (const char *p = cmd + 1; *p; p++) {
+            if (!isdigit((unsigned char)*p) || ++digits > 10) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int pc_send_cmd(const char *cmd) {
+    if (g_pc_fd < 0 || !is_valid_pc_cmd(cmd)) return -1;
     char out[32];
     int n = snprintf(out, sizeof(out), "CMD %s\n", cmd);
-    if (n > 0) {
-        if (send(g_pc_fd, out, (size_t)n, MSG_NOSIGNAL) < 0) { /* ignore */ }
-    }
+    if (n <= 0 || (size_t)n >= sizeof(out)) return -1;
+    return pc_tx_enqueue(out, (size_t)n);
 }
 
 typedef struct {
@@ -712,16 +812,31 @@ static int pc_open_fft_udp(void) {
 
 static void pc_drain_fft_udp(int ufd, int input_mode, uint64_t now) {
     uint8_t pkt[520];
-    ssize_t n;
-    while ((n = recv(ufd, pkt, sizeof(pkt), 0)) > 0) {
-        if (input_mode != 1 || n < (ssize_t)(4 + 64 * 4 + 64 * 4)) continue;
+    int pkts = 0;
+    while (pkts++ < 16) {
+        struct sockaddr_in from;
+        socklen_t flen = sizeof(from);
+        ssize_t n = recvfrom(ufd, pkt, sizeof(pkt), 0, (struct sockaddr *)&from, &flen);
+        if (n <= 0) break;
+        // Filter UDP FFT packets to the active TCP companion peer IP (consistency guard)
+        if (g_pc_fd < 0 || g_pc_peer_ip == 0 || from.sin_addr.s_addr != g_pc_peer_ip) continue;
+        if (input_mode != 1 || n != (ssize_t)(4 + 64 * 4 + 64 * 4)) continue;
         uint32_t magic = 0;
         memcpy(&magic, pkt, 4);
         if (magic != FFT_MAGIC) continue;
         pc_fft_shm_ensure();
         if (!g_fft_shm) continue;
-        memcpy(g_fft_shm->bands_l, pkt + 4, 64 * sizeof(float));
-        memcpy(g_fft_shm->bands_r, pkt + 4 + 64 * sizeof(float), 64 * sizeof(float));
+        float bl[64], br[64];
+        memcpy(bl, pkt + 4, sizeof(bl));
+        memcpy(br, pkt + 4 + sizeof(bl), sizeof(br));
+        for (int i = 0; i < 64; i++) {
+            if (!isfinite(bl[i]) || bl[i] < -72.0f) bl[i] = -72.0f;
+            else if (bl[i] > 0.0f) bl[i] = 0.0f;
+            if (!isfinite(br[i]) || br[i] < -72.0f) br[i] = -72.0f;
+            else if (br[i] > 0.0f) br[i] = 0.0f;
+        }
+        memcpy(g_fft_shm->bands_l, bl, sizeof(bl));
+        memcpy(g_fft_shm->bands_r, br, sizeof(br));
         g_fft_shm->magic = FFT_MAGIC;
         g_fft_shm->ts_ms = now;
         g_fft_shm->seq++;
@@ -757,15 +872,17 @@ static int pc_open_ctl_sock(void) {
         close(fd);
         return -1;
     }
-    chmod(PC_CTL_SOCK, 0666);
+    chmod(PC_CTL_SOCK, 0600);
     return fd;
 }
 
 static void pc_handle_line(char *line, uint64_t now) {
-    if (strncmp(line, "PING", 4) == 0) {
+    if (strcmp(line, "PING") == 0) {
         return;
     } else if (strncmp(line, "STATE ", 6) == 0) {
         const char *s = line + 6;
+        if (strcmp(s, "playing") != 0 && strcmp(s, "paused") != 0 && strcmp(s, "stopped") != 0)
+            return;
         strncpy(g_pc_st.state, s, sizeof(g_pc_st.state) - 1);
         g_pc_st.state[sizeof(g_pc_st.state) - 1] = '\0';
         g_pc_st.at_ms = now;
@@ -777,68 +894,94 @@ static void pc_handle_line(char *line, uint64_t now) {
         char *f2 = strchr(f1, '|'); if (!f2) return; *f2++ = '\0';
         char *f3 = strchr(f2, '|'); if (!f3) return; *f3++ = '\0';
         char *f4 = strchr(f3, '|'); if (!f4) return; *f4++ = '\0';
-        g_pc_st.duration_ms = (uint32_t)strtoul(p, NULL, 10);
-        g_pc_st.position_ms = (uint32_t)strtoul(f1, NULL, 10);
+        char *e1 = NULL, *e2 = NULL;
+        unsigned long dur = strtoul(p, &e1, 10);
+        unsigned long pos = strtoul(f1, &e2, 10);
+        if (!e1 || *e1 != '\0' || !e2 || *e2 != '\0') return;
+        g_pc_st.duration_ms = (uint32_t)dur;
+        g_pc_st.position_ms = (uint32_t)pos;
         g_pc_st.at_ms = now;
         strncpy(g_pc_st.title,  f2, sizeof(g_pc_st.title) - 1);  g_pc_st.title[sizeof(g_pc_st.title) - 1] = '\0';
         strncpy(g_pc_st.artist, f3, sizeof(g_pc_st.artist) - 1); g_pc_st.artist[sizeof(g_pc_st.artist) - 1] = '\0';
         strncpy(g_pc_st.album,  f4, sizeof(g_pc_st.album) - 1);  g_pc_st.album[sizeof(g_pc_st.album) - 1] = '\0';
         pc_write_state_file();
     } else if (strncmp(line, "COVER ", 6) == 0) {
-        unsigned long n = strtoul(line + 6, NULL, 10);
+        char *end = NULL;
+        unsigned long n = strtoul(line + 6, &end, 10);
+        if (!end || *end != '\0') return;
         if (n == 0) {
             g_pc_st.cover = 0;
             unlink(PC_COVER_PATH);
+            if (g_pc_colors_valid) {
+                g_pc_colors_valid = 0;
+                g_pc_colors_dirty = 1;
+            }
             pc_write_state_file();
         } else if (n <= PC_MAX_COVER) {
             g_pc_bin_expect = (size_t)n;
             g_pc_bin_got = 0;
+        } else {
+            // Unframed oversize cover would desync TCP stream: drop and let client reconnect cleanly
+            pc_disconnect();
         }
     }
 }
 
 static void pc_finish_cover(void) {
-    FILE *f = fopen(PC_COVER_TMP, "wb");
-    if (f) {
-        fwrite(g_pc_jpg_buf, 1, g_pc_bin_expect, f);
-        fclose(f);
-        rename(PC_COVER_TMP, PC_COVER_PATH);
-    }
-    int w = 0, h = 0, ch = 0;
-    uint8_t *img = stbi_load_from_memory(g_pc_jpg_buf, (int)g_pc_bin_expect, &w, &h, &ch, 3);
-    if (img && w > 0 && h > 0) {
-        extract_album_colors(img, w, h, g_pc_c1, g_pc_c2);
-        stbi_image_free(img);
-        g_pc_colors_valid = 1;
-        g_pc_colors_dirty = 1;
-    }
-    g_pc_st.cover = 1;
-    pc_write_state_file();
+    size_t len = g_pc_bin_expect;
     g_pc_bin_expect = 0;
     g_pc_bin_got = 0;
+
+    // Validate image bounds and decode BEFORE publishing to disk or advertising cover=1
+    if (!check_image_bounds(g_pc_jpg_buf, len, 512, 512 * 512)) return;
+    int w = 0, h = 0, ch = 0;
+    uint8_t *img = stbi_load_from_memory(g_pc_jpg_buf, (int)len, &w, &h, &ch, 3);
+    if (!img || w <= 0 || h <= 0) {
+        if (img) stbi_image_free(img);
+        return;
+    }
+
+    uint8_t tmp_c1[3], tmp_c2[3];
+    extract_album_colors(img, w, h, tmp_c1, tmp_c2);
+    stbi_image_free(img);
+
+    FILE *f = fopen(PC_COVER_TMP, "wb");
+    if (!f) return;
+    size_t wrote = fwrite(g_pc_jpg_buf, 1, len, f);
+    if (fclose(f) != 0 || wrote != len || rename(PC_COVER_TMP, PC_COVER_PATH) != 0) {
+        unlink(PC_COVER_TMP);
+        return;
+    }
+
+    memcpy(g_pc_c1, tmp_c1, 3);
+    memcpy(g_pc_c2, tmp_c2, 3);
+    g_pc_colors_valid = 1;
+    g_pc_colors_dirty = 1;
+    g_pc_st.cover = 1;
+    pc_write_state_file();
 }
 
 static void pc_drain_socket(uint64_t now) {
     if (g_pc_fd < 0) return;
     uint8_t tmp[4096];
-    for (;;) {
-        ssize_t r = recv(g_pc_fd, tmp, sizeof(tmp), 0);
+    size_t budget = 65536;
+    while (g_pc_fd >= 0 && budget > 0) {
+        size_t want = sizeof(tmp) < budget ? sizeof(tmp) : budget;
+        ssize_t r = recv(g_pc_fd, tmp, want, 0);
         if (r < 0) {
+            if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            close(g_pc_fd); g_pc_fd = -1;
-            g_pc_line_len = 0; g_pc_bin_expect = g_pc_bin_got = 0;
-            pc_clear_state();
+            pc_disconnect();
             return;
         }
         if (r == 0) {
-            close(g_pc_fd); g_pc_fd = -1;
-            g_pc_line_len = 0; g_pc_bin_expect = g_pc_bin_got = 0;
-            pc_clear_state();
+            pc_disconnect();
             return;
         }
+        budget -= (size_t)r;
         g_pc_last_rx_ms = now;
         size_t pos = 0;
-        while (pos < (size_t)r) {
+        while (pos < (size_t)r && g_pc_fd >= 0) {
             if (g_pc_bin_expect > 0) {
                 size_t need = g_pc_bin_expect - g_pc_bin_got;
                 size_t avail = (size_t)r - pos;
@@ -852,13 +995,18 @@ static void pc_drain_socket(uint64_t now) {
             } else {
                 uint8_t ch = tmp[pos++];
                 if (ch == '\n') {
-                    while (g_pc_line_len > 0 && g_pc_line_buf[g_pc_line_len - 1] == '\r')
-                        g_pc_line_len--;
-                    g_pc_line_buf[g_pc_line_len] = '\0';
-                    pc_handle_line(g_pc_line_buf, now);
+                    if (!g_pc_line_overflow) {
+                        while (g_pc_line_len > 0 && g_pc_line_buf[g_pc_line_len - 1] == '\r')
+                            g_pc_line_len--;
+                        g_pc_line_buf[g_pc_line_len] = '\0';
+                        pc_handle_line(g_pc_line_buf, now);
+                    }
                     g_pc_line_len = 0;
+                    g_pc_line_overflow = 0;
                 } else if (g_pc_line_len + 1 < sizeof(g_pc_line_buf)) {
                     g_pc_line_buf[g_pc_line_len++] = (char)ch;
+                } else {
+                    g_pc_line_overflow = 1;
                 }
             }
         }
@@ -925,11 +1073,14 @@ int main(void) {
     int knobs_showing_art = 0;
     int prev_pc_active = 0;
 
-    // Debounce timers so rapid skips never hammer mq_ui
+    // Debounce timers so rapid skips never hammer mq_ui (non-blocking scheduled actions)
     uint64_t meta_due_ms = 0;
+    uint64_t prog_due_ms = 0;
     uint64_t cover_due_ms = 0;
     uint64_t clear_due_ms = 0;
+    uint64_t clear_cover_due_ms = 0;
     uint64_t last_ui_push_ms = 0;
+    uint64_t last_sock_retry_ms = 0;
     int ui_showing_spotify = 0;
 
     time_t last_cover_mtime = 0;
@@ -939,12 +1090,18 @@ int main(void) {
     uint64_t last_ir_ms = 0;
 
     while (!g_quit) {
-        int poll_ms = (led_fade_step > 0) ? 28 : (pc_fft_sent ? 20 : 100);
+        int has_ui_sched = (prog_due_ms != 0 || clear_cover_due_ms != 0);
+        int poll_ms = (led_fade_step > 0 || has_ui_sched) ? 28 : (pc_fft_sent == 1 ? 20 : 100);
         struct pollfd pfds[5];
         int nfds = 0, ir_i = -1, srv_i = -1, pc_i = -1, ctl_i = -1, fft_i = -1;
         if (ir_fd >= 0)     { ir_i  = nfds; pfds[nfds].fd = ir_fd;     pfds[nfds].events = POLLIN; nfds++; }
         if (pc_srv_fd >= 0) { srv_i = nfds; pfds[nfds].fd = pc_srv_fd; pfds[nfds].events = POLLIN; nfds++; }
-        if (g_pc_fd >= 0)   { pc_i  = nfds; pfds[nfds].fd = g_pc_fd;   pfds[nfds].events = POLLIN; nfds++; }
+        if (g_pc_fd >= 0)   {
+            pc_i  = nfds;
+            pfds[nfds].fd = g_pc_fd;
+            pfds[nfds].events = POLLIN | ((g_pc_tx_off < g_pc_tx_len) ? POLLOUT : 0);
+            nfds++;
+        }
         if (pc_ctl_fd >= 0) { ctl_i = nfds; pfds[nfds].fd = pc_ctl_fd; pfds[nfds].events = POLLIN; nfds++; }
         if (pc_fft_fd >= 0) { fft_i = nfds; pfds[nfds].fd = pc_fft_fd; pfds[nfds].events = POLLIN; nfds++; }
         if (nfds > 0) poll(pfds, (nfds_t)nfds, poll_ms);
@@ -952,34 +1109,49 @@ int main(void) {
 
         uint64_t now = mono_ms();
 
-        // 0. PC LAN sync accept, receive, UDP FFT, and touchscreen control relay
+        // Retry any optional listener socket that failed to open at startup
+        if ((pc_srv_fd < 0 || pc_ctl_fd < 0 || pc_fft_fd < 0) &&
+            (now - last_sock_retry_ms >= 5000ULL)) {
+            last_sock_retry_ms = now;
+            if (pc_srv_fd < 0) pc_srv_fd = pc_open_tcp_listener();
+            if (pc_ctl_fd < 0) pc_ctl_fd = pc_open_ctl_sock();
+            if (pc_fft_fd < 0) pc_fft_fd = pc_open_fft_udp();
+        }
+
+        // 0. PC LAN sync accept, receive, outgoing flush, UDP FFT, and touchscreen control relay
         if (srv_i >= 0 && (pfds[srv_i].revents & POLLIN)) {
-            int cfd = accept(pc_srv_fd, NULL, NULL);
+            struct sockaddr_in peer;
+            socklen_t plen = sizeof(peer);
+            int cfd = accept(pc_srv_fd, (struct sockaddr *)&peer, &plen);
             if (cfd >= 0) {
                 int fl = fcntl(cfd, F_GETFL, 0);
                 if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
-                if (g_pc_fd >= 0) close(g_pc_fd);
+                // Clean handover: reset previous companion session state & queues
+                if (g_pc_fd >= 0) pc_disconnect();
                 g_pc_fd = cfd;
-                g_pc_line_len = 0; g_pc_bin_expect = g_pc_bin_got = 0;
+                g_pc_peer_ip = peer.sin_addr.s_addr;
                 g_pc_last_rx_ms = now;
                 pc_fft_sent = -1; // force re-sync FFT state on reconnect
             }
         }
-        if (pc_i >= 0 && (pfds[pc_i].revents & (POLLIN | POLLERR | POLLHUP))) {
+        if (pc_i >= 0 && g_pc_fd >= 0 && (pfds[pc_i].revents & POLLOUT)) {
+            pc_tx_flush();
+        }
+        if (pc_i >= 0 && g_pc_fd >= 0 && (pfds[pc_i].revents & (POLLIN | POLLERR | POLLHUP))) {
             pc_drain_socket(now);
         }
         if (fft_i >= 0 && (pfds[fft_i].revents & POLLIN)) {
             pc_drain_fft_udp(pc_fft_fd, input_mode, now);
         }
         if (g_pc_fd >= 0 && (now - g_pc_last_rx_ms) > 25000ULL) {
-            close(g_pc_fd); g_pc_fd = -1;
-            pc_clear_state();
+            pc_disconnect();
         }
         if (g_pc_fd >= 0) {
             int want_fft = (input_mode == 1 && access(SPEC_ON_FLAG, F_OK) == 0) ? 1 : 0;
             if (want_fft != pc_fft_sent) {
-                pc_fft_sent = want_fft;
-                pc_send_raw(want_fft ? "FFT 1\n" : "FFT 0\n");
+                if (pc_send_raw(want_fft ? "FFT 1\n" : "FFT 0\n") == 0) {
+                    pc_fft_sent = want_fft;
+                }
             }
         } else {
             pc_fft_sent = 0;
@@ -987,7 +1159,8 @@ int main(void) {
         if (ctl_i >= 0 && (pfds[ctl_i].revents & POLLIN)) {
             char cbuf[32];
             ssize_t cn;
-            while ((cn = recv(pc_ctl_fd, cbuf, sizeof(cbuf) - 1, 0)) > 0) {
+            int cnt = 0;
+            while (cnt++ < 16 && (cn = recv(pc_ctl_fd, cbuf, sizeof(cbuf) - 1, 0)) > 0) {
                 cbuf[cn] = '\0';
                 pc_send_cmd(cbuf);
             }
@@ -1133,49 +1306,74 @@ int main(void) {
             }
         }
 
-        // 5. Execute debounced UI pushes (never closer than 150 ms apart)
-        if (input_mode == 7 && (now - last_ui_push_ms) >= 150) {
-            if (clear_due_ms != 0 && now >= clear_due_ms) {
-                clear_due_ms = 0;
-                push_media_info(&st);
-                usleep(120000);
-                push_cover(0);
-                pushed_st = st;
-                ui_showing_spotify = 0;
-                last_cover_track[0] = '\0';
-                last_cover_mtime = 0;
-                last_ui_push_ms = mono_ms();
-                if (knobs_showing_art) {
-                    // Restore stock blue softly when Spotify stops
-                    memcpy(led_start, led_cur, sizeof(led_cur));
-                    k15_ws2812_targets(KNOB_MODE_PRIMARY, rgb_level, stock_blue, stock_blue, led_target);
-                    led_fade_step = 1;
-                    last_fade_ms = 0;
-                    knobs_showing_art = 0;
+        // 5. Execute debounced UI pushes (non-blocking scheduled actions, checked delivery + retry)
+        if (input_mode == 7 && (now - last_ui_push_ms) >= 120) {
+            if (clear_cover_due_ms != 0 && now >= clear_cover_due_ms) {
+                if (push_cover(0) == 0) {
+                    clear_cover_due_ms = 0;
+                    last_ui_push_ms = now;
+                } else {
+                    clear_cover_due_ms = now + 200;
+                }
+            } else if (prog_due_ms != 0 && now >= prog_due_ms && active) {
+                uint32_t p = current_pos_ms(&st, now);
+                if (push_progress(p) == 0) {
+                    prog_due_ms = 0;
+                    last_prog_sec = p / 1000;
+                    last_prog_push = now;
+                    last_ui_push_ms = now;
+                } else {
+                    prog_due_ms = now + 200;
+                }
+            } else if (clear_due_ms != 0 && now >= clear_due_ms) {
+                if (push_media_info(&st) == 0) {
+                    clear_due_ms = 0;
+                    clear_cover_due_ms = now + 120;
+                    prog_due_ms = 0;
+                    pushed_st = st;
+                    ui_showing_spotify = 0;
+                    last_cover_track[0] = '\0';
+                    last_cover_mtime = 0;
+                    last_ui_push_ms = now;
+                    if (knobs_showing_art) {
+                        // Restore stock blue softly when Spotify stops
+                        memcpy(led_start, led_cur, sizeof(led_cur));
+                        k15_ws2812_targets(KNOB_MODE_PRIMARY, rgb_level, stock_blue, stock_blue, led_target);
+                        led_fade_step = 1;
+                        last_fade_ms = 0;
+                        knobs_showing_art = 0;
+                    }
+                } else {
+                    clear_due_ms = now + 200;
                 }
             } else if (meta_due_ms != 0 && now >= meta_due_ms && active) {
-                meta_due_ms = 0;
-                push_media_info(&st);
-                pushed_st = st;
-                ui_showing_spotify = 1;
-                uint32_t p = current_pos_ms(&st, now);
-                usleep(100000);
-                push_progress(p);
-                last_prog_sec = p / 1000;
-                last_prog_push = mono_ms();
-                last_ui_push_ms = last_prog_push;
-                // Ensure cover update waits at least 250 ms after a202
-                if (cover_due_ms != 0 && cover_due_ms < last_ui_push_ms + 250)
-                    cover_due_ms = last_ui_push_ms + 250;
+                if (push_media_info(&st) == 0) {
+                    meta_due_ms = 0;
+                    clear_cover_due_ms = 0;
+                    pushed_st = st;
+                    ui_showing_spotify = 1;
+                    prog_due_ms = now + 120;
+                    last_ui_push_ms = now;
+                    // Ensure cover update waits at least 260 ms after a202
+                    if (cover_due_ms != 0 && cover_due_ms < now + 260)
+                        cover_due_ms = now + 260;
+                } else {
+                    meta_due_ms = now + 200;
+                }
             } else if (cover_due_ms != 0 && now >= cover_due_ms && active) {
-                cover_due_ms = 0;
                 struct stat csb;
                 if (st.cover && stat(COVER_SRC, &csb) == 0) {
-                    push_cover(1);
-                    last_cover_mtime = csb.st_mtime;
-                    strncpy(last_cover_track, st.track, sizeof(last_cover_track) - 1);
-                    last_cover_track[sizeof(last_cover_track) - 1] = '\0';
-                    last_ui_push_ms = mono_ms();
+                    if (push_cover(1) == 0) {
+                        cover_due_ms = 0;
+                        last_cover_mtime = csb.st_mtime;
+                        strncpy(last_cover_track, st.track, sizeof(last_cover_track) - 1);
+                        last_cover_track[sizeof(last_cover_track) - 1] = '\0';
+                        last_ui_push_ms = now;
+                    } else {
+                        cover_due_ms = now + 300;
+                    }
+                } else {
+                    cover_due_ms = 0;
                 }
             }
         }
@@ -1183,15 +1381,16 @@ int main(void) {
         // 6. Periodic 1-second progress tick while playing on Streaming input
         if (input_mode == 7 && ui_showing_spotify &&
             strcmp(st.state, "playing") == 0 &&
-            meta_due_ms == 0 && cover_due_ms == 0 &&
+            meta_due_ms == 0 && prog_due_ms == 0 && cover_due_ms == 0 &&
             (now - last_prog_push) >= 900 && (now - last_ui_push_ms) >= 250) {
             uint32_t p = current_pos_ms(&st, now);
             uint32_t sec = p / 1000;
             if (sec != last_prog_sec) {
-                push_progress(p);
-                last_prog_sec = sec;
-                last_prog_push = now;
-                last_ui_push_ms = now;
+                if (push_progress(p) == 0) {
+                    last_prog_sec = sec;
+                    last_prog_push = now;
+                    last_ui_push_ms = now;
+                }
             }
         }
 

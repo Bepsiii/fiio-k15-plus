@@ -516,23 +516,23 @@ static int query_fiio_input_mode(int force) {
 }
 
 static void send_pc_ctl(const char *cmd) {
-    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return;
     struct sockaddr_un a;
     memset(&a, 0, sizeof(a));
     a.sun_family = AF_UNIX;
     strncpy(a.sun_path, PC_CTL_SOCK, sizeof(a.sun_path) - 1);
-    sendto(fd, cmd, strlen(cmd), 0, (struct sockaddr *)&a, sizeof(a));
+    sendto(fd, cmd, strlen(cmd), MSG_DONTWAIT, (struct sockaddr *)&a, sizeof(a));
     close(fd);
 }
 
-static void read_pc_state(uint64_t now) {
+static void read_pc_state(uint64_t now, int force) {
     static time_t last_st_mtime = 0;
     static off_t last_st_size = -1;
     static ino_t last_st_ino = 0;
     static int have_st = 0;
 
-    if (now - last_pc_read_ms < 250) return;
+    if (!force && now - last_pc_read_ms < 250) return;
     last_pc_read_ms = now;
 
     struct stat st_sb;
@@ -545,7 +545,7 @@ static void read_pc_state(uint64_t now) {
         }
         return;
     }
-    if (have_st && st_sb.st_mtime == last_st_mtime &&
+    if (!force && have_st && st_sb.st_mtime == last_st_mtime &&
         st_sb.st_size == last_st_size && st_sb.st_ino == last_st_ino) {
         return;
     }
@@ -600,6 +600,12 @@ static void read_pc_state(uint64_t now) {
     if (!raw) { fclose(cf); return; }
     size_t got = fread(raw, 1, (size_t)sb.st_size, cf);
     fclose(cf);
+    int iw = 0, ih = 0, ic = 0;
+    if (got == 0 || !stbi_info_from_memory(raw, (int)got, &iw, &ih, &ic) ||
+        iw <= 0 || ih <= 0 || iw > 512 || ih > 512) {
+        free(raw);
+        return;
+    }
     int w = 0, h = 0, ch = 0;
     uint8_t *img = stbi_load_from_memory(raw, (int)got, &w, &h, &ch, 3);
     free(raw);
@@ -1165,6 +1171,7 @@ static int in_box(int x, int y, int bx, int by, int bw, int bh) {
 
 static void enter_lights_ui(void) {
     lights_mode = 1;
+    set_spec_flag(0); // Pause FFT capture while Lights panel is open
     lights_load_cfg(&g_lcfg);
     lights_read_colors(g_ui_c1, g_ui_c2);
     if (g_lcfg.govee_count == 0) {
@@ -1404,6 +1411,7 @@ static void handle_lights_tap(int x, int y) {
     if (in_box(x, y, 16, 42, 240, 48)) {
         lights_mode = 0;
         usb_mode = lights_return_usb;
+        set_spec_flag(usb_mode ? 0 : 1);
         g_ui_dirty = 1;
         return;
     }
@@ -1718,8 +1726,9 @@ int main(void) {
         if (cur_input_mode != prev_mode && spec_visible) {
             if (usb_mode && cur_input_mode != 1) {
                 close_spec(0);
+            } else if (lights_mode && lights_return_usb && cur_input_mode != 1) {
+                close_spec(0);
             } else if (!usb_mode && !lights_mode) {
-                // Switched input while FFT was open: close cleanly so stock UI shows the new input
                 close_spec(0);
             }
         }
@@ -1796,7 +1805,7 @@ int main(void) {
                                         usb_mode = 1;
                                         set_spec_flag(0);
                                         last_pc_read_ms = 0;
-                                        read_pc_state(now);
+                                        read_pc_state(now, 1);
                                         lights_read_colors(g_ui_c1, g_ui_c2);
                                         render_usb_now_playing(now);
                                     } else {
@@ -1823,7 +1832,7 @@ int main(void) {
                                     usb_mode = 1;
                                     set_spec_flag(0);
                                     last_pc_read_ms = 0;
-                                    read_pc_state(now);
+                                    read_pc_state(now, 1);
                                     render_usb_now_playing(now);
                                     draw_volume_hud(now);
                                     fb_present(canvas);
@@ -1868,7 +1877,9 @@ int main(void) {
                     fb_present(canvas);
                 }
             } else if (usb_mode) {
-                read_pc_state(now);
+                int seek_expired = (g_seek_hold_until_ms != 0 && now >= g_seek_hold_until_ms);
+                if (seek_expired) g_seek_hold_until_ms = 0;
+                read_pc_state(now, seek_expired);
                 uint64_t uh = hash_usb_ui(now, vol_active);
                 if (g_vol_dirty || g_ui_dirty || uh != last_usb_hash ||
                     now - last_draw_ms >= 2000) {
