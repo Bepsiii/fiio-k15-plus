@@ -1,49 +1,47 @@
-# K15+ security and privacy
+# Security & Privacy
 
 [Home](README.md) · [User guide](docs/GUIDE.md) · [Technical reference](docs/TECHNICAL.md)
 
-K15+ is an unofficial experiment for a K15 on a **trusted private network**. Start with the physical volume low. The Connect launcher requests an initial software volume of 100. Confirm the selected output and level before listening.
+K15+ is meant for a **trusted home network**. Start with your physical volume low — `librespot` launches at software volume 100 so you can control loudness cleanly from the K15's own knob.
 
-## Network boundaries
+## Local network exposure
 
-[aundhe1m’s K15 development notes](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/development.md) document stock network ADB access. On the tested v159 setup, a host that can reach TCP 5555 can obtain a privileged shell without a password. K15+ uses this existing service for deployment. Stopping K15+ leaves stock ADB running.
+As documented in [aundhe1m's K15 notes](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/development.md), stock K15 firmware v159 already exposes unauthenticated root ADB on TCP `5555`. K15+ uses that existing service to deploy and leaves it untouched when stopped.
 
-Keep untrusted devices off this network. Do not forward these ports to the internet. The companion protocol has no login or transport encryption. Anyone with network access to the bridge could interfere with the display or replace the current companion connection. Use one companion at a time.
+Don't expose your K15 to untrusted networks or forward any of these ports to the internet. K15+'s companion protocol has no login or encryption, so anyone on the same LAN could send display metadata or take over the active companion slot. Only run one PC companion at a time.
 
-| Interface | What crosses it |
+| Port / Socket | Used for |
 |---|---|
-| Stock TCP 5555 | Privileged deployment and diagnostics over network ADB |
-| K15 TCP 15442 | Active PC sends metadata, timing, artwork and optional lyrics. K15 sends transport commands and requests spectrum updates. |
-| K15 UDP 15443 | Stereo frequency levels. The active TCP peer address must match. This filter does not establish identity. |
-| Govee UDP 4001–4003 | Optional multicast discovery, replies, status queries and colours on the LAN |
-| Local Unix socket `/tmp/k15-pc-ctl.sock` | Renderer commands to the bridge, mode `0600` |
+| **Stock TCP 5555** | Stock FiiO network ADB (used by `deploy.ps1` / `deploy.sh`) |
+| **K15 TCP 15442** | Windows companion metadata, cover art, lyrics, and K15→PC transport commands |
+| **K15 UDP 15443** | On-demand stereo FFT bands (filtered to the active TCP peer IP) |
+| **Govee UDP 4001–4003** | Optional local LAN discovery, power status checks, and color updates |
+| **Unix `/tmp/k15-pc-ctl.sock`** | Local touch commands from `k15-spec` to `k15-spotbridge` (`0600`) |
 
-The Windows companion analyses the selected output only when the spectrum is requested. Its UDP payload contains levels from the endpoint mix, which may include other apps. The USB audio stream goes directly to the DAC. Neither this packet nor a lyric lookup contains raw PCM.
+WASAPI loopback only runs while the FFT screen is open and sends frequency band levels (not raw audio).
 
 ## Lyrics
 
-The native Windows companion contacts **[LRCLIB](https://lrclib.net/)** over HTTPS when tracks change, even with Simple mode closed. The exact lookup sends title and artist, with album and duration when available. Fallback search sends title and artist. Results are cached in PC memory. Timed text goes over the local TCP connection to `/tmp/k15-pc.lrc`.
+By default, the native Windows companion queries **[LRCLIB](https://lrclib.net/)** over HTTPS whenever the active track changes (even if Simple mode isn't open), sending the track title and artist (plus album and duration for exact matches). Results are cached in RAM on your PC and sent over LAN to `/tmp/k15-pc.lrc`.
 
-To disable lookups, add `--no-lyrics` to the native executable’s arguments. The installer starts the default configuration immediately. If you require **no lookups from first use**, use the [manual launch instructions](docs/GUIDE.md#manual-launch-without-lyrics) and skip the standard installer. For a scheduled task, retain the option in its action and check it after reinstalls. See [Windows settings](docs/GUIDE.md#windows-companion).
+To turn this off completely, pass `--no-lyrics` to `k15-pc-sync.exe`. Note that `pc\install-autostart.ps1` starts the default configuration immediately, so if you want zero lookups from the very first run, launch it manually with `--no-lyrics` (see the [user guide](docs/GUIDE.md#launching-manually-without-lyrics)) or edit the Scheduled Task arguments.
 
-## Storage and removal
+## What touches storage & how to clean up
 
-“Zero-flash” means **no firmware flashing**. It does not mean zero writes to data storage. The K15 software runs in userspace, interacts with the display, input, audio and lighting drivers and leaves stock executable files, boot scripts and firmware partitions in place.
+"Zero-flash" means **no firmware flashing** — K15+ never modifies firmware partitions, rootfs, boot scripts, `mq_ui`, or `mq_player`. It does still write its own files and settings in userspace:
 
-| Location | Contents and cleanup |
+| Path | What's stored & how it's cleaned up |
 |---|---|
-| `/usr/data/spotify/` | K15+ binaries, launcher scripts, `lights.conf` and the player cache. The K15 uninstaller deletes this directory, including preferences and saved sign-in. |
-| `/usr/data/spotify/cache/` | Player credentials and volume can persist across reboots. The offline cache links into RAM. |
-| `/usr/data/fiio/cover.jpg` | Stock Streaming artwork location. A cover may remain or be replaced by the stock player. Uninstall does not restore a previous cover. |
-| `/tmp` and `/dev/shm` | Playback state, covers, timed text, sockets, logs, temporary cache and spectrum buffers. Some temporary data can remain after stop or uninstall until reboot. |
-| Windows | The sign-in task and staged files under `%LOCALAPPDATA%\FiiO-K15-Sync` are removed by [the separate PC uninstaller](pc/uninstall-autostart.ps1). |
-| Build computer | Local deployment keys, downloads, Python environment, build outputs and any backups remain under your control. |
+| `/usr/data/spotify/` | K15+ binaries, scripts, `lights.conf`, and `cache/`. Deleted completely by `deploy.ps1 uninstall` / `deploy.sh uninstall`. |
+| `/usr/data/spotify/cache/` | Spotify `credentials.json` and saved volume (survives reboots). `cache/offline` is symlinked into RAM (`/tmp`). |
+| `/usr/data/fiio/cover.jpg` | Stock FiiO Streaming artwork file, updated on Spotify track changes (left as-is on uninstall, overwritten next time stock Streaming plays). |
+| `/tmp` and `/dev/shm` | Ephemeral state, PC cover/lyrics, logs, sockets, and FFT buffers (wiped automatically on reboot). |
+| **Windows PC** | Login task `FiiO-K15-PC-Sync` and `%LOCALAPPDATA%\FiiO-K15-Sync` — removed by [`pc/uninstall-autostart.ps1`](pc/uninstall-autostart.ps1). |
 
-Rebooting the DAC ends K15+ until the next start. A reboot leaves installed files and saved credentials intact. To forget the saved Spotify login while keeping the install, stop K15+, remove only `/usr/data/spotify/cache/credentials.json` on your own unit and start K15+ again. See [maintenance and removal](docs/GUIDE.md#maintenance-and-removal).
+Rebooting the K15 stops K15+ right away while keeping your install and Spotify login ready for next time you run `start`. To sign out of Spotify without uninstalling, stop K15+, delete `/usr/data/spotify/cache/credentials.json`, and start again.
 
-## Safe diagnostics
+## Quick safety rules
 
-- Do not modify firmware partitions, root filesystems, boot scripts, `mq_ui` or `mq_player`. Avoid creating the stock ADB-disable flag, which can prevent further access after boot.
-- Keep ADB keys, the player cache, access tokens, light identities and aliases, local addresses, raw captures and playback logs private. The status command can include track metadata.
-- Use sample data for public screenshots. Check filenames, visible text and embedded metadata. The [README gallery](README.md#screenshots) uses sample data from the renderer.
-- If something goes wrong, stop the suite or reboot the K15, then check stock playback before retrying. Report a minimal, redacted description with firmware and K15+ versions.
+- Never touch firmware partitions, rootfs, init scripts, or `mq_ui` / `mq_player` — and don't create FiiO's ADB-disable flag or you'll lock yourself out of network ADB.
+- Keep your `.adbkey`, Spotify `credentials.json`, `lights.conf` (device IDs/aliases), local IPs, and logs private before posting bug reports.
+- If anything acts up, run `stop` or reboot the K15 and confirm stock playback works first.
