@@ -140,11 +140,20 @@ typedef struct {
     char title[256];
     char artist[256];
     char album[256];
+    char source[48];
+    char format[48];
     uint32_t duration_ms;
     uint32_t position_ms;
+    uint32_t rate_milli; // playback speed * 1000 (e.g. 1500 = 1.5x)
+    int can_seek;
     uint64_t at_ms;
     int cover;
 } pc_state_t;
+
+// 3rd metadata row display mode on USB Now Playing (tap row to cycle): 0=Album, 1=Source, 2=Format
+static int g_usb_sub_mode = 0;
+static int g_usb_user_closed = 0;
+static int g_usb_prev_playing = 0;
 
 static pc_state_t g_pc;
 static uint32_t g_usb_art[USB_ART_SZ * USB_ART_SZ];
@@ -583,6 +592,8 @@ static void read_pc_state(uint64_t now, int force) {
     uint64_t prev_th = pc_track_identity_hash();
     memset(&g_pc, 0, sizeof(g_pc));
     strcpy(g_pc.state, "none");
+    g_pc.rate_milli = 1000;
+    g_pc.can_seek = 1;
     FILE *f = fopen(PC_STATE_PATH, "r");
     if (f) {
         char line[320];
@@ -597,8 +608,15 @@ static void read_pc_state(uint64_t now, int force) {
             else if (strcmp(k, "title") == 0) k15_utf8_copy_trunc(g_pc.title, sizeof(g_pc.title), v);
             else if (strcmp(k, "artist") == 0) k15_utf8_copy_trunc(g_pc.artist, sizeof(g_pc.artist), v);
             else if (strcmp(k, "album") == 0) k15_utf8_copy_trunc(g_pc.album, sizeof(g_pc.album), v);
+            else if (strcmp(k, "source") == 0) k15_utf8_copy_trunc(g_pc.source, sizeof(g_pc.source), v);
+            else if (strcmp(k, "format") == 0) k15_utf8_copy_trunc(g_pc.format, sizeof(g_pc.format), v);
             else if (strcmp(k, "duration") == 0) g_pc.duration_ms = (uint32_t)strtoul(v, NULL, 10);
             else if (strcmp(k, "position") == 0) g_pc.position_ms = (uint32_t)strtoul(v, NULL, 10);
+            else if (strcmp(k, "rate") == 0) {
+                uint32_t r = (uint32_t)strtoul(v, NULL, 10);
+                g_pc.rate_milli = (r >= 250 && r <= 4000) ? r : 1000;
+            }
+            else if (strcmp(k, "seek") == 0) g_pc.can_seek = atoi(v) ? 1 : 0;
             else if (strcmp(k, "at") == 0) g_pc.at_ms = strtoull(v, NULL, 10);
             else if (strcmp(k, "cover") == 0) g_pc.cover = atoi(v);
         }
@@ -1626,7 +1644,8 @@ static void usb_draw_progress_region(uint64_t now) {
     if (g_seek_dragging) {
         pos_ms = g_seek_drag_ms;
     } else if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
-        uint64_t adv = (uint64_t)pos_ms + (now - g_pc.at_ms);
+        uint32_t rate = (g_pc.rate_milli >= 250 && g_pc.rate_milli <= 4000) ? g_pc.rate_milli : 1000u;
+        uint64_t adv = (uint64_t)pos_ms + ((now - g_pc.at_ms) * (uint64_t)rate) / 1000ULL;
         pos_ms = (g_pc.duration_ms > 0 && adv > g_pc.duration_ms) ? g_pc.duration_ms : (uint32_t)adv;
     }
     // Measured stock FiiO geometry: rail x=271..555 (w=285, h=4) at y=206, thumb 8x12
@@ -1714,8 +1733,25 @@ static void render_usb_now_playing(uint64_t now) {
                        : (active ? "" : (connected ? "Waiting for PC playback" : "PC companion offline"));
     draw_text_clipped(canvas, 25.0f, 271, 124, 336, artist, col_sub, 250);
 
-    if (active && g_pc.album[0]) {
-        draw_text_clipped(canvas, 21.0f, 271, 164, 336, g_pc.album, col_dim, 240);
+    if (active) {
+        const char *row3 = NULL;
+        if (g_usb_sub_mode == 1 && g_pc.source[0]) row3 = g_pc.source;
+        else if (g_usb_sub_mode == 2 && g_pc.format[0]) row3 = g_pc.format;
+        else if (g_pc.album[0]) row3 = g_pc.album;
+        else if (g_pc.source[0]) row3 = g_pc.source;
+        else if (g_pc.format[0]) row3 = g_pc.format;
+
+        if (row3 && *row3) {
+            char subbuf[128];
+            if (g_pc.rate_milli != 1000 && g_pc.rate_milli >= 250) {
+                snprintf(subbuf, sizeof(subbuf), "%s  ·  %.2gx", row3, (double)g_pc.rate_milli / 1000.0);
+                draw_text_clipped(canvas, 21.0f, 271, 164, 336, subbuf, col_dim, 240);
+            } else {
+                draw_text_clipped(canvas, 21.0f, 271, 164, 336, row3, col_dim, 240);
+            }
+        } else {
+            draw_text_clipped(canvas, 21.0f, 271, 164, 336, "Windows PC", col_dim, 235);
+        }
     } else {
         uint32_t dot_col = connected ? 0x38D86Cu : 0x767E86u;
         fill_circle(canvas, 277, 175, 4, dot_col, 235);
@@ -1757,7 +1793,8 @@ static uint64_t hash_usb_ui(uint64_t now, int vol_active) {
     if (g_seek_dragging) {
         pos_ms = g_seek_drag_ms;
     } else if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
-        uint64_t adv = (uint64_t)pos_ms + (now - g_pc.at_ms);
+        uint32_t rate = (g_pc.rate_milli >= 250 && g_pc.rate_milli <= 4000) ? g_pc.rate_milli : 1000u;
+        uint64_t adv = (uint64_t)pos_ms + ((now - g_pc.at_ms) * (uint64_t)rate) / 1000ULL;
         pos_ms = (g_pc.duration_ms > 0 && adv > g_pc.duration_ms) ? g_pc.duration_ms : (uint32_t)adv;
     }
     uint32_t pos_key = g_seek_dragging ? (pos_ms / 100u) : (pos_ms / 1000u);
@@ -1791,20 +1828,27 @@ static uint64_t hash_lights_ui(int vol_active) {
 }
 
 static void handle_usb_tap(int x, int y) {
-    // Progress bar tap-to-seek (slider at x=270..556, y=200; generous hitbox y=178..232)
-    if (g_pc.duration_ms > 0 &&
+    // Tap 3rd metadata row (x=270..606, y=156..190) -> cycle Album / Source App / Audio Format
+    if (in_box(x, y, 270, 154, 336, 36)) {
+        g_usb_sub_mode = (g_usb_sub_mode + 1) % 3;
+        g_ui_dirty = 1;
+        return;
+    }
+    // Progress bar tap-to-seek (only when media session reports seekable)
+    if (g_pc.can_seek && g_pc.duration_ms > 0 &&
         (strcmp(g_pc.state, "playing") == 0 || strcmp(g_pc.state, "paused") == 0) &&
-        in_box(x, y, 258, 178, 310, 54)) {
+        in_box(x, y, 258, 184, 310, 50)) {
         int px = x;
-        if (px < 270) px = 270;
+        if (px < 271) px = 271;
         if (px > 556) px = 556;
-        uint32_t target_ms = (uint32_t)(((double)(px - 270) / 286.0) * (double)g_pc.duration_ms + 0.5);
+        uint32_t target_ms = (uint32_t)(((double)(px - 271) / 285.0) * (double)g_pc.duration_ms + 0.5);
         if (target_ms > g_pc.duration_ms) target_ms = g_pc.duration_ms;
         uint64_t tnow = mono_ms();
         g_pc.position_ms = target_ms;
         g_pc.at_ms = tnow;
         g_seek_target_ms = target_ms;
         g_seek_set_ms = tnow;
+        g_seek_track_hash = pc_track_identity_hash();
         g_seek_hold_until_ms = tnow + 1000;
         char scmd[24];
         snprintf(scmd, sizeof(scmd), "S%u", target_ms);
@@ -1829,8 +1873,9 @@ static void handle_usb_tap(int x, int y) {
         g_ui_dirty = 1;
         return;
     }
-    // Top-right icon (x=912, y=92): Close back to stock USB DAC screen
+    // Top-right icon (x=912, y=98): Close back to stock USB DAC screen
     if (in_box(x, y, 858, 48, 114, 88)) {
+        g_usb_user_closed = 1;
         open_swipe_dir = +1;
         close_spec(1);
         return;
@@ -2224,7 +2269,7 @@ int main(int argc, char **argv) {
                             start_y = cur_y = min_y = max_y = sy;
                             // Start live track-locked drag-to-seek or immediate button touch-down feedback
                             if (spec_visible && usb_mode && !lights_mode) {
-                                if (g_pc.duration_ms > 0 &&
+                                if (g_pc.can_seek && g_pc.duration_ms > 0 &&
                                     (strcmp(g_pc.state, "playing") == 0 || strcmp(g_pc.state, "paused") == 0) &&
                                     in_box(sx, sy, 258, 184, 310, 50)) {
                                     int px = sx < 271 ? 271 : (sx > 556 ? 556 : sx);
@@ -2385,6 +2430,7 @@ int main(int argc, char **argv) {
                                     g_ui_dirty = 1;
                                 }
                             } else if (ady >= 36 || adx >= 48) {
+                                if (usb_mode) g_usb_user_closed = 1;
                                 open_swipe_dir = (eff_dy > 0) ? -1 : +1;
                                 close_spec(1);
                             }
@@ -2392,6 +2438,34 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+        }
+
+        // Optional Auto-Open USB Now Playing when a new PC playback session begins (respects manual close)
+        if (!spec_visible && cur_input_mode == 1 && g_lcfg.auto_usb) {
+            read_pc_state(now, 0);
+            int now_playing = (strcmp(g_pc.state, "playing") == 0 && g_pc.title[0] != '\0');
+            if (!now_playing && strcmp(g_pc.state, "paused") != 0) {
+                g_usb_user_closed = 0; // Reset manual close once playback fully stops
+            }
+            if (now_playing && !g_usb_prev_playing && !g_usb_user_closed) {
+                open_swipe_dir = -1;
+                snapshot_page0();
+                int th = read_fiio_theme();
+                uint32_t bg = sample_page0_bg();
+                if (th != cur_theme_idx || bg != cur_bg) build_bg_cache(th, bg);
+                set_touch_grab(1);
+                spec_visible = 1;
+                lights_mode = 0;
+                usb_mode = 1;
+                set_spec_flag(0);
+                lights_read_colors(g_ui_c1, g_ui_c2);
+                render_usb_now_playing(now);
+                animate_slide(1, open_swipe_dir);
+                fb_damage_full();
+                last_draw_ms = mono_ms();
+                g_ui_dirty = 1;
+            }
+            g_usb_prev_playing = now_playing;
         }
 
         if (spec_visible) {
@@ -2433,7 +2507,8 @@ int main(int argc, char **argv) {
                 uint32_t pos_ms = g_pc.position_ms;
                 if (g_seek_dragging) pos_ms = g_seek_drag_ms;
                 else if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
-                    uint64_t adv = (uint64_t)pos_ms + (now - g_pc.at_ms);
+                    uint32_t rate = (g_pc.rate_milli >= 250 && g_pc.rate_milli <= 4000) ? g_pc.rate_milli : 1000u;
+                    uint64_t adv = (uint64_t)pos_ms + ((now - g_pc.at_ms) * (uint64_t)rate) / 1000ULL;
                     pos_ms = (g_pc.duration_ms > 0 && adv > g_pc.duration_ms) ? g_pc.duration_ms : (uint32_t)adv;
                 }
                 uint32_t prog_key = g_seek_dragging ? (pos_ms / 100u) : (pos_ms / 1000u);
@@ -2444,6 +2519,10 @@ int main(int argc, char **argv) {
                 sh = fnv_str(sh, g_pc.title);
                 sh = fnv_str(sh, g_pc.artist);
                 sh = fnv_str(sh, g_pc.album);
+                sh = fnv_str(sh, g_pc.source);
+                sh = fnv_str(sh, g_pc.format);
+                sh = fnv_bytes(sh, &g_pc.rate_milli, sizeof(g_pc.rate_milli));
+                sh = fnv_bytes(sh, &g_usb_sub_mode, sizeof(g_usb_sub_mode));
                 sh = fnv_bytes(sh, &g_pc.duration_ms, sizeof(g_pc.duration_ms));
                 sh = fnv_bytes(sh, &g_usb_art_ok, sizeof(g_usb_art_ok));
                 sh = fnv_bytes(sh, &g_usb_art_ino, sizeof(g_usb_art_ino));

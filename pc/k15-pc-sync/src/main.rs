@@ -49,17 +49,17 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    WAVEFORMATEX,
+    eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 
-const NFFT: usize = 1024;
 const NBANDS: usize = 64;
 const FFT_MAGIC: u32 = 0x4B313553; // "K15S"
 
@@ -82,16 +82,33 @@ enum SampleFmt {
 
 // ---------- Fast On-Demand Windows WASAPI Loopback -> 50 fps Stereo FFT ----------
 
+// Adaptive FFT size keeps ~43-47 Hz bin spacing even at 96/192/384 kHz hi-res USB DAC rates
+fn choose_nfft(sample_rate_hz: f64) -> usize {
+    if sample_rate_hz <= 56_000.0 {
+        1024
+    } else if sample_rate_hz <= 112_000.0 {
+        2048
+    } else if sample_rate_hz <= 224_000.0 {
+        4096
+    } else {
+        8192
+    }
+}
+
 struct WasapiFft {
     running: Arc<AtomicBool>,
     handle: Mutex<Option<thread::JoinHandle<()>>>,
+    device_pref: String,
+    mix_label: Arc<Mutex<String>>,
 }
 
 impl WasapiFft {
-    fn new() -> Self {
+    fn new(device_pref: String, mix_label: Arc<Mutex<String>>) -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             handle: Mutex::new(None),
+            device_pref,
+            mix_label,
         }
     }
 
@@ -100,7 +117,9 @@ impl WasapiFft {
             return;
         }
         let running = self.running.clone();
-        let h = thread::spawn(move || fft_worker(running, host, port));
+        let pref = self.device_pref.clone();
+        let mix_label = self.mix_label.clone();
+        let h = thread::spawn(move || fft_worker(running, host, port, pref, mix_label));
         *self.handle.lock().unwrap() = Some(h);
     }
 
@@ -112,10 +131,11 @@ impl WasapiFft {
     }
 }
 
-fn fft_radix2(re: &mut [f32; NFFT], im: &mut [f32; NFFT]) {
+fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
     let mut j = 0usize;
-    for i in 1..NFFT {
-        let mut bit = NFFT >> 1;
+    for i in 1..n {
+        let mut bit = n >> 1;
         while (j & bit) != 0 {
             j ^= bit;
             bit >>= 1;
@@ -127,13 +147,13 @@ fn fft_radix2(re: &mut [f32; NFFT], im: &mut [f32; NFFT]) {
         }
     }
     let mut len = 2usize;
-    while len <= NFFT {
+    while len <= n {
         let ang = -2.0 * std::f64::consts::PI / (len as f64);
         let wlr = ang.cos() as f32;
         let wli = ang.sin() as f32;
         let half = len >> 1;
         let mut i = 0;
-        while i < NFFT {
+        while i < n {
             let (mut wr, mut wi) = (1.0f32, 0.0f32);
             for k in 0..half {
                 let u = i + k;
@@ -154,19 +174,43 @@ fn fft_radix2(re: &mut [f32; NFFT], im: &mut [f32; NFFT]) {
     }
 }
 
-fn fft_worker(running: Arc<AtomicBool>, host: String, port: u16) {
+unsafe fn pick_wasapi_device(enumerator: &IMMDeviceEnumerator, pref: &str) -> Option<IMMDevice> {
+    let pref_lc = pref.trim().to_ascii_lowercase();
+    if !pref_lc.is_empty() && pref_lc != "auto" && pref_lc != "default" {
+        if let Ok(coll) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            let cnt = coll.GetCount().unwrap_or(0);
+            for idx in 0..cnt {
+                if let Ok(dev) = coll.Item(idx) {
+                    if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
+                        if let Ok(prop) = store.GetValue(&PKEY_Device_FriendlyName) {
+                            let name = prop.to_string().to_ascii_lowercase();
+                            let matched = if pref_lc == "k15" {
+                                name.contains("k15") || name.contains("fiio")
+                            } else {
+                                name.contains(&pref_lc)
+                            };
+                            if matched {
+                                return Some(dev);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()
+}
+
+fn fft_worker(
+    running: Arc<AtomicBool>,
+    host: String,
+    port: u16,
+    device_pref: String,
+    mix_label: Arc<Mutex<String>>,
+) {
     let _running_guard = RunningGuard(running.clone());
     let _com = ComGuard::new();
 
-    let mut hann = [0.0f32; NFFT];
-    for (i, h) in hann.iter_mut().enumerate() {
-        *h = 0.5 * (1.0 - (2.0 * PI * (i as f32) / ((NFFT - 1) as f32)).cos());
-    }
-
-    let mut ring_l = [0.0f32; NFFT];
-    let mut ring_r = [0.0f32; NFFT];
-    let mut re = [0.0f32; NFFT];
-    let mut im = [0.0f32; NFFT];
     let mut pkt = [0u8; 4 + NBANDS * 8];
     pkt[0..4].copy_from_slice(&FFT_MAGIC.to_le_bytes());
 
@@ -178,17 +222,7 @@ fn fft_worker(running: Arc<AtomicBool>, host: String, port: u16) {
 
     while running.load(Ordering::Relaxed) {
         let ok = unsafe {
-            run_wasapi_session(
-                &running,
-                &udp,
-                &dest,
-                &hann,
-                &mut ring_l,
-                &mut ring_r,
-                &mut re,
-                &mut im,
-                &mut pkt,
-            )
+            run_wasapi_session(&running, &udp, &dest, &device_pref, &mix_label, &mut pkt)
         };
         if !ok && running.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(350));
@@ -200,11 +234,8 @@ unsafe fn run_wasapi_session(
     running: &Arc<AtomicBool>,
     udp: &UdpSocket,
     dest: &str,
-    hann: &[f32; NFFT],
-    ring_l: &mut [f32; NFFT],
-    ring_r: &mut [f32; NFFT],
-    re: &mut [f32; NFFT],
-    im: &mut [f32; NFFT],
+    device_pref: &str,
+    mix_label: &Arc<Mutex<String>>,
     pkt: &mut [u8; 4 + NBANDS * 8],
 ) -> bool {
     let enumerator: IMMDeviceEnumerator =
@@ -212,9 +243,9 @@ unsafe fn run_wasapi_session(
             Ok(e) => e,
             Err(_) => return false,
         };
-    let device = match enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
-        Ok(d) => d,
-        Err(_) => return false,
+    let device = match pick_wasapi_device(&enumerator, device_pref) {
+        Some(d) => d,
+        None => return false,
     };
     let client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
         Ok(c) => c,
@@ -229,6 +260,17 @@ unsafe fn run_wasapi_session(
     let bps = fmt.wBitsPerSample as usize;
     let block_align = (fmt.nBlockAlign as usize).max(1);
     let sr = (fmt.nSamplesPerSec as f64).max(8000.0);
+
+    // Record honest Windows shared-mode mix rate label for K15 INFO display
+    {
+        let khz = sr / 1000.0;
+        let lbl = if (khz - khz.round()).abs() < 0.05 {
+            format!("Windows Mix {:.0}K", khz)
+        } else {
+            format!("Windows Mix {:.1}K", khz)
+        };
+        *mix_label.lock().unwrap() = lbl;
+    }
 
     // Inspect WAVEFORMATEXTENSIBLE.SubFormat accurately instead of assuming float for all 32-bit streams
     let sample_fmt = if fmt.wFormatTag == 3 && bps == 32 {
@@ -277,13 +319,24 @@ unsafe fn run_wasapi_session(
         return false;
     }
 
+    let nfft = choose_nfft(sr);
+    let mask = nfft - 1;
+    let mut hann = vec![0.0f32; nfft];
+    for (i, h) in hann.iter_mut().enumerate() {
+        *h = 0.5 * (1.0 - (2.0 * PI * (i as f32) / ((nfft - 1) as f32)).cos());
+    }
+    let mut ring_l = vec![0.0f32; nfft];
+    let mut ring_r = vec![0.0f32; nfft];
+    let mut re = vec![0.0f32; nfft];
+    let mut im = vec![0.0f32; nfft];
+
     // Precompute 64 log-spaced band bin edges (28 Hz .. 18 kHz) matching k15-vumeter.c exactly
     let mut band_lo_bin = [1.0f32; NBANDS];
     let mut band_hi_bin = [1.0f32; NBANDS];
     let mut tilt = [0.0f32; NBANDS];
     let f_min = 28.0f64;
     let f_max = 18000.0f64.min(sr * 0.48);
-    let bin_hz = sr / (NFFT as f64);
+    let bin_hz = sr / (nfft as f64);
     for b in 0..NBANDS {
         let f_lo = f_min * (f_max / f_min).powf(b as f64 / NBANDS as f64);
         let f_hi = f_min * (f_max / f_min).powf((b + 1) as f64 / NBANDS as f64);
@@ -298,17 +351,15 @@ unsafe fn run_wasapi_session(
         tilt[b] = 8.0 + oct * 2.8;
     }
 
-    let mut mag2_l = [0.0f32; NFFT / 2 + 1];
-    let mut mag2_r = [0.0f32; NFFT / 2 + 1];
-    let inv_norm = 4.0f32 / (NFFT as f32);
+    let mut mag2_l = vec![0.0f32; nfft / 2 + 1];
+    let mut mag2_r = vec![0.0f32; nfft / 2 + 1];
+    let inv_norm = 4.0f32 / (nfft as f32);
     let inv_norm2 = inv_norm * inv_norm;
 
     let mut wr = 0usize;
     let mut last_send = Instant::now();
     let mut last_audio_at = Instant::now() - Duration::from_secs(1);
     let mut sent_silence = false;
-    ring_l.fill(0.0);
-    ring_r.fill(0.0);
 
     while running.load(Ordering::Relaxed) {
         let mut next_pkt = match capture.GetNextPacketSize() {
@@ -333,7 +384,7 @@ unsafe fn run_wasapi_session(
                 for _ in 0..frames {
                     ring_l[wr] = 0.0;
                     ring_r[wr] = 0.0;
-                    wr = (wr + 1) & (NFFT - 1);
+                    wr = (wr + 1) & mask;
                 }
             } else {
                 last_audio_at = Instant::now();
@@ -382,7 +433,7 @@ unsafe fn run_wasapi_session(
                     };
                     ring_l[wr] = sl;
                     ring_r[wr] = sr_s;
-                    wr = (wr + 1) & (NFFT - 1);
+                    wr = (wr + 1) & mask;
                 }
             }
             if capture.ReleaseBuffer(frames).is_err() {
@@ -400,7 +451,6 @@ unsafe fn run_wasapi_session(
 
         if last_send.elapsed() >= Duration::from_millis(20) {
             last_send = Instant::now();
-            // Clear rolling buffer & pause UDP transmission when no audio packets arrive for >= 150 ms
             if last_audio_at.elapsed() >= Duration::from_millis(150) {
                 if !sent_silence {
                     ring_l.fill(0.0);
@@ -418,17 +468,17 @@ unsafe fn run_wasapi_session(
                 thread::sleep(Duration::from_millis(25));
                 continue;
             }
-            for i in 0..NFFT {
-                let idx = (wr + i) & (NFFT - 1);
+            for i in 0..nfft {
+                let idx = (wr + i) & mask;
                 re[i] = ring_l[idx] * hann[i];
                 im[i] = ring_r[idx] * hann[i];
             }
-            fft_radix2(re, im);
+            fft_radix2(&mut re, &mut im);
 
             mag2_l[0] = (re[0] * re[0]) * inv_norm2;
             mag2_r[0] = (im[0] * im[0]) * inv_norm2;
-            for k in 1..(NFFT / 2) {
-                let nk = NFFT - k;
+            for k in 1..(nfft / 2) {
+                let nk = nfft - k;
                 let lr = 0.5 * (re[k] + re[nk]);
                 let li = 0.5 * (im[k] - im[nk]);
                 let rr = 0.5 * (im[k] + im[nk]);
@@ -436,14 +486,14 @@ unsafe fn run_wasapi_session(
                 mag2_l[k] = (lr * lr + li * li) * inv_norm2;
                 mag2_r[k] = (rr * rr + ri * ri) * inv_norm2;
             }
-            mag2_l[NFFT / 2] = (re[NFFT / 2] * re[NFFT / 2]) * inv_norm2;
-            mag2_r[NFFT / 2] = (im[NFFT / 2] * im[NFFT / 2]) * inv_norm2;
+            mag2_l[nfft / 2] = (re[nfft / 2] * re[nfft / 2]) * inv_norm2;
+            mag2_r[nfft / 2] = (im[nfft / 2] * im[nfft / 2]) * inv_norm2;
 
             for b in 0..NBANDS {
                 let lo = band_lo_bin[b];
                 let hi = band_hi_bin[b];
                 let k0 = (lo.floor() as usize).max(1);
-                let k1 = (hi.ceil() as usize).min(NFFT / 2).max(k0);
+                let k1 = (hi.ceil() as usize).min(nfft / 2).max(k0);
 
                 let (pwr_l, pwr_r) = if hi - lo < 1.0 {
                     let mid = 0.5 * (lo + hi);
@@ -453,8 +503,8 @@ unsafe fn run_wasapi_session(
                         km = 1;
                         frac = 0.0;
                     }
-                    if km >= (NFFT / 2) as isize {
-                        km = (NFFT / 2 - 1) as isize;
+                    if km >= (nfft / 2) as isize {
+                        km = (nfft / 2 - 1) as isize;
                         frac = 1.0;
                     }
                     let ku = km as usize;
@@ -519,19 +569,158 @@ fn clean_field(s: &str) -> String {
         .to_string()
 }
 
-fn best_session(mgr: &SmtcManager) -> Option<SmtcSession> {
-    if let Ok(list) = mgr.GetSessions() {
-        for i in 0..list.Size().unwrap_or(0) {
-            if let Ok(s) = list.GetAt(i) {
-                if let Ok(pb) = s.GetPlaybackInfo() {
-                    if pb.PlaybackStatus().ok() == Some(PlaybackStatus::Playing) {
-                        return Some(s);
-                    }
+fn friendly_source_name(app_id: &str) -> String {
+    let lc = app_id.to_ascii_lowercase();
+    if lc.contains("spotify") {
+        "Spotify".into()
+    } else if lc.contains("tidal") {
+        "TIDAL".into()
+    } else if lc.contains("applemusic") || lc.contains("itunes") {
+        "Apple Music".into()
+    } else if lc.contains("qobuz") {
+        "Qobuz".into()
+    } else if lc.contains("musicbee") {
+        "MusicBee".into()
+    } else if lc.contains("foobar") {
+        "Foobar2000".into()
+    } else if lc.contains("vlc") {
+        "VLC".into()
+    } else if lc.contains("chrome") {
+        "Chrome".into()
+    } else if lc.contains("msedge") || lc.contains("edge") {
+        "Edge".into()
+    } else if lc.contains("firefox") {
+        "Firefox".into()
+    } else if lc.contains("brave") {
+        "Brave".into()
+    } else {
+        clean_field(app_id.split(['\\', '/', '!']).next_back().unwrap_or(""))
+            .trim_end_matches(".exe")
+            .to_string()
+    }
+}
+
+fn is_music_app(app_id: &str) -> bool {
+    let lc = app_id.to_ascii_lowercase();
+    lc.contains("spotify")
+        || lc.contains("tidal")
+        || lc.contains("applemusic")
+        || lc.contains("qobuz")
+        || lc.contains("musicbee")
+        || lc.contains("foobar")
+        || lc.contains("aimp")
+        || lc.contains("vlc")
+}
+
+// Sticky intelligent SMTC session selector shared between metadata sync and IR remote commands
+struct SessionSelector {
+    pin_app: String,
+    active_app: String,
+}
+
+impl SessionSelector {
+    fn new(pin_app: String) -> Self {
+        Self {
+            pin_app: pin_app.to_ascii_lowercase(),
+            active_app: String::new(),
+        }
+    }
+
+    fn select(&mut self, mgr: &SmtcManager) -> Option<SmtcSession> {
+        let mut sessions = Vec::new();
+        if let Ok(list) = mgr.GetSessions() {
+            for i in 0..list.Size().unwrap_or(0) {
+                if let Ok(s) = list.GetAt(i) {
+                    let app = s
+                        .SourceAppUserModelId()
+                        .map(|x| x.to_string_lossy())
+                        .unwrap_or_default();
+                    let st = s
+                        .GetPlaybackInfo()
+                        .and_then(|p| p.PlaybackStatus())
+                        .ok();
+                    sessions.push((s, app, st));
                 }
             }
         }
+
+        // 1. Explicit --app pin wins
+        if !self.pin_app.is_empty() {
+            if let Some((s, app, _)) = sessions
+                .iter()
+                .find(|(_, a, st)| {
+                    *st == Some(PlaybackStatus::Playing)
+                        && a.to_ascii_lowercase().contains(&self.pin_app)
+                })
+                .or_else(|| {
+                    sessions
+                        .iter()
+                        .find(|(_, a, _)| a.to_ascii_lowercase().contains(&self.pin_app))
+                })
+            {
+                self.active_app = app.clone();
+                return Some(s.clone());
+            }
+        }
+
+        // 2. Sticky: keep currently active session while it is STILL Playing
+        if !self.active_app.is_empty() {
+            if let Some((s, _, _)) = sessions.iter().find(|(_, a, st)| {
+                *a == self.active_app && *st == Some(PlaybackStatus::Playing)
+            }) {
+                return Some(s.clone());
+            }
+        }
+
+        // 3. Prefer a Playing dedicated music player over browser tabs
+        if let Some((s, app, _)) = sessions
+            .iter()
+            .find(|(_, a, st)| *st == Some(PlaybackStatus::Playing) && is_music_app(a))
+        {
+            self.active_app = app.clone();
+            return Some(s.clone());
+        }
+
+        // 4. Any Playing session (preferring Windows current session if playing)
+        if let Ok(cur) = mgr.GetCurrentSession() {
+            if cur.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).ok()
+                == Some(PlaybackStatus::Playing)
+            {
+                self.active_app = cur
+                    .SourceAppUserModelId()
+                    .map(|x| x.to_string_lossy())
+                    .unwrap_or_default();
+                return Some(cur);
+            }
+        }
+        if let Some((s, app, _)) = sessions
+            .iter()
+            .find(|(_, _, st)| *st == Some(PlaybackStatus::Playing))
+        {
+            self.active_app = app.clone();
+            return Some(s.clone());
+        }
+
+        // 5. Retain previously active session while Paused so K15 remote Play resumes it
+        if !self.active_app.is_empty() {
+            if let Some((s, _, _)) = sessions
+                .iter()
+                .find(|(_, a, st)| *a == self.active_app && *st == Some(PlaybackStatus::Paused))
+            {
+                return Some(s.clone());
+            }
+        }
+
+        // 6. Fallback to Windows current session
+        if let Ok(cur) = mgr.GetCurrentSession() {
+            self.active_app = cur
+                .SourceAppUserModelId()
+                .map(|x| x.to_string_lossy())
+                .unwrap_or_default();
+            return Some(cur);
+        }
+        None
     }
-    mgr.GetCurrentSession().ok()
 }
 
 fn fnv1a_64(data: &[u8]) -> u64 {
@@ -717,8 +906,14 @@ fn read_line_bounded<R: BufRead>(
     Ok(n)
 }
 
-fn handle_cmd(mgr: &SmtcManager, cmd: &str, wake: &Arc<(Mutex<u32>, Condvar)>) {
-    if let Some(sess) = best_session(mgr) {
+fn handle_cmd(
+    mgr: &SmtcManager,
+    selector: &Arc<Mutex<SessionSelector>>,
+    cmd: &str,
+    wake: &Arc<(Mutex<u32>, Condvar)>,
+) {
+    let sess = selector.lock().unwrap().select(mgr);
+    if let Some(sess) = sess {
         let c = cmd.trim();
         if let Some(ms_str) = c.strip_prefix('S') {
             if let Ok(ms) = ms_str.parse::<i64>() {
@@ -726,7 +921,6 @@ fn handle_cmd(mgr: &SmtcManager, cmd: &str, wake: &Arc<(Mutex<u32>, Condvar)>) {
                 let _ = sess
                     .TryChangePlaybackPositionAsync(ticks)
                     .and_then(|op| op.get());
-                // Signal main loop to schedule a non-blocking post-seek META verification
                 signal_wake(wake, WAKE_SEEK);
             }
             return;
@@ -759,6 +953,8 @@ fn main() {
     let mut host = std::env::var("K15_HOST").unwrap_or_default();
     let mut port: u16 = 15442;
     let mut fft_port: u16 = 15443;
+    let mut device_pref = std::env::var("K15_DEVICE").unwrap_or_else(|_| "k15".to_string());
+    let mut pin_app = std::env::var("K15_APP").unwrap_or_default();
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -774,6 +970,14 @@ fn main() {
             }
             "--fft-port" if i + 1 < args.len() => {
                 fft_port = args[i + 1].parse().unwrap_or(15443);
+                i += 2;
+            }
+            "--device" if i + 1 < args.len() => {
+                device_pref = args[i + 1].clone();
+                i += 2;
+            }
+            "--app" if i + 1 < args.len() => {
+                pin_app = args[i + 1].clone();
                 i += 2;
             }
             "--version" | "-V" => {
@@ -811,7 +1015,9 @@ fn main() {
         }));
     }
 
-    let fft = Arc::new(WasapiFft::new());
+    let mix_label = Arc::new(Mutex::new(String::new()));
+    let fft = Arc::new(WasapiFft::new(device_pref, mix_label.clone()));
+    let selector = Arc::new(Mutex::new(SessionSelector::new(pin_app)));
     let mut hooked: Option<SessionHooks> = None;
     let addr = format!("{}:{}", host, port);
 
@@ -832,6 +1038,7 @@ fn main() {
         let rx_host = host.clone();
         let rx_wake = wake.clone();
         let rx_mgr = mgr.clone();
+        let rx_sel = selector.clone();
 
         let reader_handle = stream.try_clone().ok().map(|rs| {
             thread::spawn(move || {
@@ -844,7 +1051,7 @@ fn main() {
                         Ok(_) => {
                             let s = line.trim();
                             if let Some(cmd) = s.strip_prefix("CMD ") {
-                                handle_cmd(&rx_mgr, cmd, &rx_wake);
+                                handle_cmd(&rx_mgr, &rx_sel, cmd, &rx_wake);
                             } else if s == "FFT 1" {
                                 rx_fft.start(rx_host.clone(), fft_port);
                             } else if s == "FFT 0" {
@@ -861,6 +1068,7 @@ fn main() {
 
         let mut last_state = String::new();
         let mut last_meta_key = String::new();
+        let mut last_info_line = String::new();
         let mut last_track_key = String::new();
         let mut last_title = String::new();
         let mut last_artist = String::new();
@@ -899,17 +1107,37 @@ fn main() {
                 .map(|t| Instant::now() >= t)
                 .unwrap_or(false);
 
-            if let Some(sess) = best_session(&mgr) {
+            let active_sess = selector.lock().unwrap().select(&mgr);
+            if let Some(sess) = active_sess {
                 let same_session = hooked.as_ref().map(|h| h.sess == sess).unwrap_or(false);
                 if !same_session {
                     hooked = Some(SessionHooks::attach(sess.clone(), &wake));
                 }
 
-                let st_str = match sess.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()) {
-                    Ok(PlaybackStatus::Playing) => "playing",
-                    Ok(PlaybackStatus::Paused) => "paused",
+                let pb_info = sess.GetPlaybackInfo().ok();
+                let st_str = match pb_info.as_ref().and_then(|p| p.PlaybackStatus().ok()) {
+                    Some(PlaybackStatus::Playing) => "playing",
+                    Some(PlaybackStatus::Paused) => "paused",
                     _ => "stopped",
                 };
+                let rate_f64 = pb_info
+                    .as_ref()
+                    .and_then(|p| p.PlaybackRate().ok())
+                    .and_then(|r| r.Value().ok())
+                    .filter(|&v| v.is_finite() && (0.25..=4.0).contains(&v))
+                    .unwrap_or(1.0);
+                let rate_milli = (rate_f64 * 1000.0).round() as u32;
+                let can_seek = pb_info
+                    .as_ref()
+                    .and_then(|p| p.Controls().ok())
+                    .and_then(|c| c.IsPlaybackPositionEnabled().ok())
+                    .unwrap_or(true);
+                let raw_app = sess
+                    .SourceAppUserModelId()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default();
+                let source_name = friendly_source_name(&raw_app);
+                let fmt_str = mix_label.lock().unwrap().clone();
 
                 let (mut dur_ms, mut pos_ms) = (0i64, 0i64);
                 if let Ok(tl) = sess.GetTimelineProperties() {
@@ -924,7 +1152,7 @@ fn main() {
                             if let Some(lu_ms) = winrt_ticks_to_unix_ms(lu.UniversalTime) {
                                 let delta = now_unix_ms() - lu_ms;
                                 if delta > 0 && delta < 3_600_000 {
-                                    pos_ms += delta;
+                                    pos_ms += ((delta as f64) * rate_f64).round() as i64;
                                     if dur_ms > 0 && pos_ms > dur_ms {
                                         pos_ms = dur_ms;
                                     }
@@ -955,13 +1183,28 @@ fn main() {
                 let mut pos_jumped = false;
                 if last_pos_ms >= 0 {
                     if st_str == "playing" {
-                        let expected = last_pos_ms + last_pos_at.elapsed().as_millis() as i64;
+                        let expected = last_pos_ms
+                            + ((last_pos_at.elapsed().as_millis() as f64) * rate_f64).round() as i64;
                         if (pos_ms - expected).abs() > 2500 {
                             pos_jumped = true;
                         }
                     } else if (pos_ms - last_pos_ms).abs() > 500 {
                         pos_jumped = true;
                     }
+                }
+
+                let info_line = format!(
+                    "INFO {}|{}|{}|{}",
+                    rate_milli,
+                    if can_seek { 1 } else { 0 },
+                    clean_field(&source_name),
+                    clean_field(&fmt_str)
+                );
+                if info_line != last_info_line {
+                    if send_line(&mut stream, &info_line).is_err() {
+                        break;
+                    }
+                    last_info_line = info_line;
                 }
 
                 if seek_due || meta_key != last_meta_key || pos_jumped || st_str != last_state {
@@ -1103,18 +1346,33 @@ mod tests {
     }
 
     #[test]
+    fn test_adaptive_nfft_and_source_names() {
+        assert_eq!(choose_nfft(44_100.0), 1024);
+        assert_eq!(choose_nfft(48_000.0), 1024);
+        assert_eq!(choose_nfft(96_000.0), 2048);
+        assert_eq!(choose_nfft(192_000.0), 4096);
+        assert_eq!(choose_nfft(384_000.0), 8192);
+        assert_eq!(friendly_source_name("Spotify.exe"), "Spotify");
+        assert_eq!(friendly_source_name("chrome.exe"), "Chrome");
+        assert_eq!(friendly_source_name("TIDAL.exe"), "TIDAL");
+        assert!(is_music_app("Spotify.exe"));
+        assert!(!is_music_app("chrome.exe"));
+    }
+
+    #[test]
     fn test_stereo_packed_fft_channel_isolation() {
         // Left-only pure sine wave at bin 16 (~750 Hz @ 48 kHz); Right = digital silence
-        let mut re = [0.0f32; NFFT];
-        let mut im = [0.0f32; NFFT];
+        let nfft = 1024usize;
+        let mut re = vec![0.0f32; nfft];
+        let mut im = vec![0.0f32; nfft];
         let k_tone = 16usize;
-        for i in 0..NFFT {
-            let w = 0.5 * (1.0 - (2.0 * PI * (i as f32) / ((NFFT - 1) as f32)).cos());
-            re[i] = (2.0 * PI * (k_tone as f32) * (i as f32) / (NFFT as f32)).sin() * w;
+        for i in 0..nfft {
+            let w = 0.5 * (1.0 - (2.0 * PI * (i as f32) / ((nfft - 1) as f32)).cos());
+            re[i] = (2.0 * PI * (k_tone as f32) * (i as f32) / (nfft as f32)).sin() * w;
             im[i] = 0.0;
         }
         fft_radix2(&mut re, &mut im);
-        let nk = NFFT - k_tone;
+        let nk = nfft - k_tone;
         let lr = 0.5 * (re[k_tone] + re[nk]);
         let li = 0.5 * (im[k_tone] - im[nk]);
         let rr = 0.5 * (im[k_tone] + im[nk]);

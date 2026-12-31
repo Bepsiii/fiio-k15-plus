@@ -722,6 +722,10 @@ static void tail_poll(log_tail_t *t, const spot_state_t *st, int input_mode, int
 // ---------- PC USB-mode LAN Sync Receiver (TCP :15442 + local /tmp/k15-pc-ctl.sock) ----------
 
 static spot_state_t g_pc_st;
+static uint32_t g_pc_rate_milli = 1000;
+static int g_pc_can_seek = 1;
+static char g_pc_source[48] = "";
+static char g_pc_format[48] = "";
 static uint8_t g_pc_jpg_buf[PC_MAX_COVER];
 static char g_pc_line_buf[1024];
 static size_t g_pc_line_len = 0;
@@ -740,11 +744,15 @@ static size_t g_pc_tx_len = 0;
 static void pc_write_state_file(void) {
     FILE *f = fopen(PC_STATE_TMP, "w");
     if (!f) return;
-    int ok = (fprintf(f, "state=%s\ntitle=%s\nartist=%s\nalbum=%s\nduration=%u\nposition=%u\nat=%llu\ncover=%d\n",
+    int ok = (fprintf(f,
+                      "state=%s\ntitle=%s\nartist=%s\nalbum=%s\nduration=%u\nposition=%u\n"
+                      "at=%llu\ncover=%d\nrate=%u\nseek=%d\nsource=%s\nformat=%s\n",
                       g_pc_st.state[0] ? g_pc_st.state : "none",
                       g_pc_st.title, g_pc_st.artist, g_pc_st.album,
                       g_pc_st.duration_ms, g_pc_st.position_ms,
-                      (unsigned long long)g_pc_st.at_ms, g_pc_st.cover) > 0);
+                      (unsigned long long)g_pc_st.at_ms, g_pc_st.cover,
+                      g_pc_rate_milli, g_pc_can_seek ? 1 : 0,
+                      g_pc_source, g_pc_format) > 0);
     if (fclose(f) != 0 || !ok) {
         unlink(PC_STATE_TMP);
         return;
@@ -755,6 +763,10 @@ static void pc_write_state_file(void) {
 static void pc_clear_state(void) {
     memset(&g_pc_st, 0, sizeof(g_pc_st));
     strcpy(g_pc_st.state, "none");
+    g_pc_rate_milli = 1000;
+    g_pc_can_seek = 1;
+    g_pc_source[0] = '\0';
+    g_pc_format[0] = '\0';
     unlink(PC_COVER_PATH);
     cancel_govee_sync();
     if (g_pc_colors_valid) {
@@ -941,6 +953,19 @@ static void pc_handle_line(char *line, uint64_t now) {
         k15_utf8_copy_trunc(g_pc_st.title,  sizeof(g_pc_st.title),  f2);
         k15_utf8_copy_trunc(g_pc_st.artist, sizeof(g_pc_st.artist), f3);
         k15_utf8_copy_trunc(g_pc_st.album,  sizeof(g_pc_st.album),  f4);
+        pc_write_state_file();
+    } else if (strncmp(line, "INFO ", 5) == 0) {
+        // INFO rate_milli|can_seek|source|format
+        char *p = line + 5;
+        char *f1 = strchr(p, '|'); if (!f1) return; *f1++ = '\0';
+        char *f2 = strchr(f1, '|'); if (!f2) return; *f2++ = '\0';
+        char *f3 = strchr(f2, '|'); if (!f3) return; *f3++ = '\0';
+        unsigned long rm = strtoul(p, NULL, 10);
+        if (rm < 250 || rm > 4000) rm = 1000;
+        g_pc_rate_milli = (uint32_t)rm;
+        g_pc_can_seek = atoi(f1) ? 1 : 0;
+        k15_utf8_copy_trunc(g_pc_source, sizeof(g_pc_source), f2);
+        k15_utf8_copy_trunc(g_pc_format, sizeof(g_pc_format), f3);
         pc_write_state_file();
     } else if (strncmp(line, "COVER ", 6) == 0) {
         char *end = NULL;
