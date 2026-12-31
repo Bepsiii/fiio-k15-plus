@@ -56,11 +56,14 @@
 #define PC_STATE_TMP      "/tmp/k15-pc.state.tmp"
 #define PC_COVER_PATH     "/tmp/k15-pc.jpg"
 #define PC_COVER_TMP      "/tmp/k15-pc.jpg.tmp"
+#define PC_LYRICS_PATH    "/tmp/k15-pc.lrc"
+#define PC_LYRICS_TMP     "/tmp/k15-pc.lrc.tmp"
 #define PC_CTL_SOCK       "/tmp/k15-pc-ctl.sock"
 #define PC_TCP_PORT       15442
 #define PC_FFT_UDP_PORT   15443
 #define SPEC_ON_FLAG      "/tmp/k15-spec.on"
 #define PC_MAX_COVER      (256 * 1024)
+#define PC_MAX_LYRICS     (32 * 1024)
 #define CACHE_MAX_AGE_SEC 1800
 #define CACHE_MAX_BYTES   (1024 * 1024)
 #define SPOT_LOG_MAX_SZ   (256 * 1024)
@@ -733,6 +736,7 @@ static void tail_poll(log_tail_t *t, const spot_state_t *st, int input_mode, int
 static spot_state_t g_pc_st;
 static uint32_t g_pc_rate_milli = 1000;
 static int g_pc_can_seek = 1;
+static int g_pc_lyrics = 0;
 static char g_pc_source[48] = "";
 static char g_pc_format[48] = "";
 static uint8_t g_pc_jpg_buf[PC_MAX_COVER];
@@ -741,6 +745,7 @@ static size_t g_pc_line_len = 0;
 static int g_pc_line_overflow = 0;
 static size_t g_pc_bin_expect = 0;
 static size_t g_pc_bin_got = 0;
+static int g_pc_bin_kind = 0; // 1 = COVER, 2 = LYRICS
 static uint64_t g_pc_last_rx_ms = 0;
 static int g_pc_fd = -1;
 static uint32_t g_pc_peer_ip = 0;
@@ -755,13 +760,13 @@ static void pc_write_state_file(void) {
     if (!f) return;
     int ok = (fprintf(f,
                       "state=%s\ntitle=%s\nartist=%s\nalbum=%s\nduration=%u\nposition=%u\n"
-                      "at=%llu\ncover=%d\nrate=%u\nseek=%d\nsource=%s\nformat=%s\n",
+                      "at=%llu\ncover=%d\nrate=%u\nseek=%d\nsource=%s\nformat=%s\nlyrics=%d\n",
                       g_pc_st.state[0] ? g_pc_st.state : "none",
                       g_pc_st.title, g_pc_st.artist, g_pc_st.album,
                       g_pc_st.duration_ms, g_pc_st.position_ms,
                       (unsigned long long)g_pc_st.at_ms, g_pc_st.cover,
                       g_pc_rate_milli, g_pc_can_seek ? 1 : 0,
-                      g_pc_source, g_pc_format) > 0);
+                      g_pc_source, g_pc_format, g_pc_lyrics ? 1 : 0) > 0);
     if (fclose(f) != 0 || !ok) {
         unlink(PC_STATE_TMP);
         return;
@@ -774,9 +779,11 @@ static void pc_clear_state(void) {
     strcpy(g_pc_st.state, "none");
     g_pc_rate_milli = 1000;
     g_pc_can_seek = 1;
+    g_pc_lyrics = 0;
     g_pc_source[0] = '\0';
     g_pc_format[0] = '\0';
     unlink(PC_COVER_PATH);
+    unlink(PC_LYRICS_PATH);
     if (g_pc_colors_valid) {
         g_pc_colors_valid = 0;
         g_pc_colors_dirty = 1;
@@ -794,6 +801,7 @@ static void pc_disconnect(void) {
     g_pc_line_overflow = 0;
     g_pc_bin_expect = 0;
     g_pc_bin_got = 0;
+    g_pc_bin_kind = 0;
     g_pc_tx_off = 0;
     g_pc_tx_len = 0;
     pc_clear_state();
@@ -998,17 +1006,51 @@ static void pc_handle_line(char *line, uint64_t now) {
         } else if (n <= PC_MAX_COVER) {
             g_pc_bin_expect = (size_t)n;
             g_pc_bin_got = 0;
+            g_pc_bin_kind = 1;
         } else {
             // Unframed oversize cover would desync TCP stream: drop and let client reconnect cleanly
             pc_disconnect();
         }
+    } else if (strncmp(line, "LYRICS ", 7) == 0) {
+        char *end = NULL;
+        unsigned long n = strtoul(line + 7, &end, 10);
+        if (!end || *end != '\0') return;
+        if (n == 0) {
+            g_pc_lyrics = 0;
+            unlink(PC_LYRICS_PATH);
+            pc_write_state_file();
+        } else if (n <= PC_MAX_LYRICS) {
+            g_pc_bin_expect = (size_t)n;
+            g_pc_bin_got = 0;
+            g_pc_bin_kind = 2;
+        } else {
+            pc_disconnect();
+        }
     }
+}
+
+static void pc_finish_lyrics(void) {
+    size_t len = g_pc_bin_expect;
+    g_pc_bin_expect = 0;
+    g_pc_bin_got = 0;
+    g_pc_bin_kind = 0;
+
+    FILE *f = fopen(PC_LYRICS_TMP, "wb");
+    if (!f) return;
+    size_t wrote = fwrite(g_pc_jpg_buf, 1, len, f);
+    if (fclose(f) != 0 || wrote != len || rename(PC_LYRICS_TMP, PC_LYRICS_PATH) != 0) {
+        unlink(PC_LYRICS_TMP);
+        return;
+    }
+    g_pc_lyrics = 1;
+    pc_write_state_file();
 }
 
 static void pc_finish_cover(void) {
     size_t len = g_pc_bin_expect;
     g_pc_bin_expect = 0;
     g_pc_bin_got = 0;
+    g_pc_bin_kind = 0;
 
     // Validate image bounds and decode BEFORE publishing to disk or advertising cover=1
     if (!check_image_bounds(g_pc_jpg_buf, len, 512, 512 * 512)) return;
@@ -1068,7 +1110,8 @@ static void pc_drain_socket(uint64_t now) {
                 g_pc_bin_got += take;
                 pos += take;
                 if (g_pc_bin_got >= g_pc_bin_expect) {
-                    pc_finish_cover();
+                    if (g_pc_bin_kind == 2) pc_finish_lyrics();
+                    else pc_finish_cover();
                 }
             } else {
                 uint8_t ch = tmp[pos++];

@@ -188,6 +188,19 @@ static void test_usb_policy(void) {
     CHECK(!k15_usb_row_hit(900, 180, 336));
     for (int y = 0; y < 240; ++y)
         CHECK(!(k15_usb_row_hit(300, y, 700) && k15_usb_seek_hit(300, y, 712)));
+
+    // Synced lyrics binary-search lookup (150 ms vocal downbeat lead)
+    k15_lrc_line_t lrc[3] = {
+        { 10000u, "First line" },
+        { 15000u, "Second line" },
+        { 22500u, "Final line" },
+    };
+    CHECK(k15_lrc_find_idx(lrc, 0, 12000u) == -1);
+    CHECK(k15_lrc_find_idx(lrc, 3, 9800u) == -1);
+    CHECK(k15_lrc_find_idx(lrc, 3, 9900u) == 0);   // 9900 + 150 >= 10000
+    CHECK(k15_lrc_find_idx(lrc, 3, 14800u) == 0);
+    CHECK(k15_lrc_find_idx(lrc, 3, 14900u) == 1);  // 14900 + 150 >= 15000
+    CHECK(k15_lrc_find_idx(lrc, 3, 60000u) == 2);
 }
 
 int main(void) {

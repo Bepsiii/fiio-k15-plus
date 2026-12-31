@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
+use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +15,7 @@ const WAKE_MEDIA: u32 = 1 << 1;
 const WAKE_PLAYBACK: u32 = 1 << 2;
 const WAKE_TIMELINE: u32 = 1 << 3;
 const WAKE_SEEK: u32 = 1 << 4;
+const WAKE_LYRICS: u32 = 1 << 5;
 
 struct ComGuard {
     inited: bool,
@@ -55,10 +58,17 @@ use windows::Win32::Media::Audio::{
     MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
 };
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED, STGM_READ,
 };
+use windows::core::{HSTRING, PCWSTR};
 
 const NBANDS: usize = 64;
 const FFT_MAGIC: u32 = 0x4B313553; // "K15S"
@@ -772,6 +782,567 @@ fn fnv1a_64(data: &[u8]) -> u64 {
     h
 }
 
+// ---------- Non-Blocking LRCLIB Synced Lyrics Fetcher (Native WinHTTP, Zero Extra Crates) ----------
+
+const MAX_LYRICS_WIRE_BYTES: usize = 28 * 1024;
+const MAX_LYRICS_LINES: usize = 256;
+const MAX_LYRICS_CACHE: usize = 32;
+
+struct WinHttpGuard(*mut c_void);
+impl Drop for WinHttpGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn winhttp_get_https(host: &str, path_and_query: &str) -> Option<(u32, Vec<u8>)> {
+    unsafe {
+        let ua = HSTRING::from(format!(
+            "K15-Plus/{} (https://github.com/Bepsiii/fiio-k15-plus)",
+            env!("CARGO_PKG_VERSION")
+        ));
+        let h_sess = WinHttpOpen(
+            &ua,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if h_sess.is_null() {
+            return None;
+        }
+        let _g_sess = WinHttpGuard(h_sess);
+        let _ = WinHttpSetTimeouts(h_sess, 4000, 4000, 4000, 5000);
+
+        let w_host = HSTRING::from(host);
+        let h_conn = WinHttpConnect(h_sess, &w_host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if h_conn.is_null() {
+            return None;
+        }
+        let _g_conn = WinHttpGuard(h_conn);
+
+        let w_verb = HSTRING::from("GET");
+        let w_path = HSTRING::from(path_and_query);
+        let h_req = WinHttpOpenRequest(
+            h_conn,
+            &w_verb,
+            &w_path,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if h_req.is_null() {
+            return None;
+        }
+        let _g_req = WinHttpGuard(h_req);
+
+        WinHttpSendRequest(h_req, None, None, 0, 0, 0).ok()?;
+        WinHttpReceiveResponse(h_req, std::ptr::null_mut()).ok()?;
+
+        let mut status: u32 = 0;
+        let mut status_sz = std::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            h_req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status as *mut u32).cast()),
+            &mut status_sz,
+            std::ptr::null_mut(),
+        )
+        .ok()?;
+        if status != 200 {
+            return Some((status, Vec::new()));
+        }
+
+        let mut body = Vec::with_capacity(8192);
+        const MAX_HTTP_BODY: usize = 128 * 1024;
+        loop {
+            let mut avail: u32 = 0;
+            WinHttpQueryDataAvailable(h_req, &mut avail).ok()?;
+            if avail == 0 {
+                break;
+            }
+            let to_read = (avail as usize).min(MAX_HTTP_BODY.saturating_sub(body.len()));
+            if to_read == 0 {
+                break;
+            }
+            let start = body.len();
+            body.resize(start + to_read, 0);
+            let mut got: u32 = 0;
+            WinHttpReadData(h_req, body[start..].as_mut_ptr().cast(), to_read as u32, &mut got)
+                .ok()?;
+            body.truncate(start + got as usize);
+            if got == 0 {
+                break;
+            }
+        }
+        Some((status, body))
+    }
+}
+
+fn parse_hex4(b: &[u8]) -> Option<u16> {
+    if b.len() < 4 {
+        return None;
+    }
+    let mut v: u16 = 0;
+    for &c in &b[..4] {
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as u16,
+            b'a'..=b'f' => (c - b'a' + 10) as u16,
+            b'A'..=b'F' => (c - b'A' + 10) as u16,
+            _ => return None,
+        };
+        v = (v << 4) | d;
+    }
+    Some(v)
+}
+
+fn parse_json_string_at(bytes: &[u8], start_quote: usize) -> Option<(String, usize)> {
+    if bytes.get(start_quote) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start_quote + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((out, i + 1));
+        }
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'"' => { out.push('"'); i += 1; }
+                b'\\' => { out.push('\\'); i += 1; }
+                b'/' => { out.push('/'); i += 1; }
+                b'n' => { out.push('\n'); i += 1; }
+                b'r' => { out.push('\r'); i += 1; }
+                b't' => { out.push('\t'); i += 1; }
+                b'b' => { out.push('\u{0008}'); i += 1; }
+                b'f' => { out.push('\u{000C}'); i += 1; }
+                b'u' => {
+                    i += 1;
+                    let u1 = parse_hex4(bytes.get(i..)?)?;
+                    i += 4;
+                    if (0xD800..=0xDBFF).contains(&u1)
+                        && bytes.get(i..i + 2) == Some(b"\\u")
+                    {
+                        if let Some(u2) = parse_hex4(bytes.get(i + 2..)?) {
+                            if (0xDC00..=0xDFFF).contains(&u2) {
+                                let cp = 0x10000
+                                    + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                }
+                                i += 6;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(ch) = char::from_u32(u1 as u32) {
+                        out.push(ch);
+                    }
+                }
+                _ => {
+                    out.push(esc as char);
+                    i += 1;
+                }
+            }
+        } else {
+            // Copy contiguous unescaped UTF-8 slice cleanly
+            let seg_start = i;
+            while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\\' {
+                i += 1;
+            }
+            out.push_str(&String::from_utf8_lossy(&bytes[seg_start..i]));
+        }
+    }
+    None
+}
+
+fn find_json_string_field(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\"", key);
+    let bytes = json.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = json[search..].find(&pat) {
+        let mut p = search + rel + pat.len();
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if bytes.get(p) == Some(&b':') {
+            p += 1;
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if bytes.get(p) == Some(&b'"') {
+                return parse_json_string_at(bytes, p).map(|(s, _)| s);
+            }
+            if bytes.get(p..p + 4) == Some(b"null") {
+                return None;
+            }
+        }
+        search += rel + pat.len();
+    }
+    None
+}
+
+fn find_json_number_field(json: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{}\"", key);
+    let bytes = json.as_bytes();
+    let rel = json.find(&pat)?;
+    let mut p = rel + pat.len();
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if bytes.get(p) != Some(&b':') {
+        return None;
+    }
+    p += 1;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let start = p;
+    while p < bytes.len()
+        && (bytes[p].is_ascii_digit() || bytes[p] == b'.' || bytes[p] == b'-')
+    {
+        p += 1;
+    }
+    json.get(start..p)?.parse::<f64>().ok()
+}
+
+fn extract_best_synced_from_search(json: &str, target_dur_s: f64) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut best: Option<(f64, String)> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0i32;
+            let mut in_str = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if in_str {
+                    if c == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if c == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match c {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            if depth == 0 {
+                if let Some(obj) = json.get(start..i) {
+                    if let Some(lrc) = find_json_string_field(obj, "syncedLyrics") {
+                        if !lrc.trim().is_empty() {
+                            let diff = if target_dur_s > 0.0 {
+                                find_json_number_field(obj, "duration")
+                                    .map(|d| (d - target_dur_s).abs())
+                                    .unwrap_or(999.0)
+                            } else {
+                                0.0
+                            };
+                            if target_dur_s <= 0.0 || diff <= 6.0 {
+                                if best.as_ref().map(|(bd, _)| diff < *bd).unwrap_or(true) {
+                                    best = Some((diff, lrc));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+fn parse_lrc_timestamp_ms(tag: &str) -> Option<u32> {
+    let (mm_s, rest) = tag.split_once(':')?;
+    if mm_s.is_empty() || !mm_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mm: u32 = mm_s.parse().ok()?;
+    let (ss, frac_ms) = if let Some((ss_s, fr_s)) = rest.split_once('.') {
+        if ss_s.is_empty() || !ss_s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let ss: u32 = ss_s.parse().ok()?;
+        let digits: String = fr_s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let ms: u32 = match digits.len() {
+            0 => 0,
+            1 => digits.parse::<u32>().ok()? * 100,
+            2 => digits.parse::<u32>().ok()? * 10,
+            _ => digits[..3].parse::<u32>().ok()?,
+        };
+        (ss, ms)
+    } else {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (rest.parse::<u32>().ok()?, 0)
+    };
+    if ss >= 60 {
+        return None;
+    }
+    mm.checked_mul(60_000)?
+        .checked_add(ss * 1000)?
+        .checked_add(frac_ms)
+}
+
+fn parse_lrc_to_wire(lrc: &str) -> Vec<u8> {
+    let mut entries: Vec<(u32, String)> = Vec::new();
+    for raw_line in lrc.lines() {
+        let mut s = raw_line.trim();
+        let mut times: Vec<u32> = Vec::new();
+        while s.starts_with('[') {
+            if let Some(close) = s.find(']') {
+                let tag = &s[1..close];
+                if let Some(ms) = parse_lrc_timestamp_ms(tag) {
+                    times.push(ms);
+                    s = s[close + 1..].trim_start();
+                    continue;
+                }
+            }
+            break;
+        }
+        if times.is_empty() {
+            continue;
+        }
+        let cleaned: String = s
+            .chars()
+            .map(|c| match c {
+                '\r' | '\n' | '\t' => ' ',
+                _ => c,
+            })
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(150)
+            .collect();
+        for ms in times {
+            entries.push((ms, cleaned.clone()));
+        }
+    }
+    entries.sort_by_key(|(ms, _)| *ms);
+
+    // Collapse consecutive empty lines and emit compact "<ms>\t<text>\n" wire payload
+    let mut out = Vec::with_capacity(4096);
+    let mut count = 0usize;
+    let mut prev_empty = true;
+    for (ms, text) in entries {
+        if count >= MAX_LYRICS_LINES {
+            break;
+        }
+        let is_empty = text.is_empty();
+        if is_empty && prev_empty {
+            continue;
+        }
+        prev_empty = is_empty;
+        let line = format!("{}\t{}\n", ms, text);
+        if out.len() + line.len() > MAX_LYRICS_WIRE_BYTES {
+            break;
+        }
+        out.extend_from_slice(line.as_bytes());
+        count += 1;
+    }
+    out
+}
+
+fn fetch_lrclib_wire(title: &str, artist: &str, album: &str, dur_ms: i64) -> Vec<u8> {
+    let t = title.trim();
+    let a = artist.trim();
+    if t.is_empty() || a.is_empty() {
+        return Vec::new();
+    }
+    let dur_s = if dur_ms > 1000 { (dur_ms as f64) / 1000.0 } else { 0.0 };
+
+    // 1. Exact LRCLIB match (/api/get)
+    let mut q = format!(
+        "/api/get?artist_name={}&track_name={}",
+        url_encode_query(a),
+        url_encode_query(t)
+    );
+    if !album.trim().is_empty() {
+        q.push_str("&album_name=");
+        q.push_str(&url_encode_query(album.trim()));
+    }
+    if dur_s > 0.0 {
+        q.push_str(&format!("&duration={}", dur_s.round() as u64));
+    }
+    if let Some((200, body)) = winhttp_get_https("lrclib.net", &q) {
+        let json = String::from_utf8_lossy(&body);
+        if let Some(lrc) = find_json_string_field(&json, "syncedLyrics") {
+            let wire = parse_lrc_to_wire(&lrc);
+            if !wire.is_empty() {
+                return wire;
+            }
+        }
+    }
+
+    // 2. Fallback search (/api/search) picking closest duration match with synced lyrics
+    let sq = format!(
+        "/api/search?track_name={}&artist_name={}",
+        url_encode_query(t),
+        url_encode_query(a)
+    );
+    if let Some((200, body)) = winhttp_get_https("lrclib.net", &sq) {
+        let json = String::from_utf8_lossy(&body);
+        if let Some(lrc) = extract_best_synced_from_search(&json, dur_s) {
+            return parse_lrc_to_wire(&lrc);
+        }
+    }
+    Vec::new()
+}
+
+struct LyricsJob {
+    key: String,
+    title: String,
+    artist: String,
+    album: String,
+    dur_ms: i64,
+}
+
+struct LyricsState {
+    desired_key: String,
+    pending: Option<LyricsJob>,
+    ready: Option<(String, Vec<u8>)>,
+    cache: HashMap<String, Vec<u8>>,
+}
+
+struct LyricsFetcher {
+    shared: Arc<(Mutex<LyricsState>, Condvar)>,
+}
+
+impl LyricsFetcher {
+    fn new(wake: Arc<(Mutex<u32>, Condvar)>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(LyricsState {
+                desired_key: String::new(),
+                pending: None,
+                ready: None,
+                cache: HashMap::new(),
+            }),
+            Condvar::new(),
+        ));
+        let bg = shared.clone();
+        thread::spawn(move || loop {
+            let job = {
+                let (lock, cv) = &*bg;
+                let mut st = lock.lock().unwrap();
+                while st.pending.is_none() {
+                    st = cv.wait(st).unwrap();
+                }
+                st.pending.take().unwrap()
+            };
+
+            let wire = fetch_lrclib_wire(&job.title, &job.artist, &job.album, job.dur_ms);
+
+            let should_wake = {
+                let (lock, _) = &*bg;
+                let mut st = lock.lock().unwrap();
+                if st.cache.len() >= MAX_LYRICS_CACHE {
+                    st.cache.clear();
+                }
+                st.cache.insert(job.key.clone(), wire.clone());
+                if st.desired_key == job.key {
+                    st.ready = Some((job.key, wire));
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_wake {
+                signal_wake(&wake, WAKE_LYRICS);
+            }
+        });
+        Self { shared }
+    }
+
+    fn request(&self, key: &str, title: &str, artist: &str, album: &str, dur_ms: i64, wake: &Arc<(Mutex<u32>, Condvar)>) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        st.desired_key = key.to_string();
+        if let Some(cached) = st.cache.get(key).cloned() {
+            st.pending = None;
+            st.ready = Some((key.to_string(), cached));
+            drop(st);
+            signal_wake(wake, WAKE_LYRICS);
+            return;
+        }
+        st.ready = None;
+        if title.trim().is_empty() || artist.trim().is_empty() {
+            st.pending = None;
+            return;
+        }
+        st.pending = Some(LyricsJob {
+            key: key.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            dur_ms,
+        });
+        cv.notify_one();
+    }
+
+    fn clear(&self) {
+        let (lock, _) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        st.desired_key.clear();
+        st.pending = None;
+        st.ready = None;
+    }
+
+    fn take_ready(&self, expected_key: &str) -> Option<Vec<u8>> {
+        let (lock, _) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        if st.ready.as_ref().map(|(k, _)| k.as_str()) == Some(expected_key) {
+            st.ready.take().map(|(_, v)| v)
+        } else {
+            None
+        }
+    }
+}
+
 fn read_thumb_bytes(thumb: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
     let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
     let total = stream.Size().ok()? as usize;
@@ -1062,6 +1633,7 @@ fn main() {
 
     let mix_label = Arc::new(Mutex::new(String::new()));
     let fft = Arc::new(WasapiFft::new(device_pref, mix_label.clone()));
+    let lyrics = LyricsFetcher::new(wake.clone());
     let selector = Arc::new(Mutex::new(SessionSelector::new(pin_app)));
     let mut hooked: Option<SessionHooks> = None;
     let addr = format!("{}:{}", host, port);
@@ -1132,6 +1704,7 @@ fn main() {
         let mut next_art_check: Option<Instant> = None;
         let mut seek_verify_at: Option<Instant> = None;
         let mut cover_cleared = true;
+        let mut lyrics_cleared = true;
         let mut last_pos_ms: i64 = -1;
         let mut last_pos_at = Instant::now();
         let mut last_ping = Instant::now();
@@ -1176,6 +1749,11 @@ fn main() {
                         last_thumb_hash = 0;
                         cover_cleared = true;
                     }
+                    if !lyrics_cleared {
+                        if send_line(&mut stream, "LYRICS 0").is_err() { break; }
+                        lyrics_cleared = true;
+                    }
+                    lyrics.clear();
                     hooked = Some(SessionHooks::attach(sess.clone(), &wake));
                 }
 
@@ -1313,12 +1891,31 @@ fn main() {
                     art_retry_stage = 0;
                     // Delayed retries catch late-arriving Chrome/YouTube thumbnails without constant polling!
                     next_art_check = Some(Instant::now() + Duration::from_millis(250));
+                    if !lyrics_cleared {
+                        if send_line(&mut stream, "LYRICS 0").is_err() {
+                            break;
+                        }
+                        lyrics_cleared = true;
+                    }
+                    lyrics.request(&last_track_key, &last_title, &last_artist, &last_album, dur_ms, &wake);
                 } else if art_retry_due {
                     const RETRY_MS: [u64; 4] = [250, 750, 1500, 3000];
                     art_retry_stage += 1;
                     next_art_check = RETRY_MS
                         .get(art_retry_stage)
                         .map(|&ms| track_changed_at + Duration::from_millis(ms));
+                }
+
+                if let Some(wire) = lyrics.take_ready(&last_track_key) {
+                    if !wire.is_empty() {
+                        if send_line(&mut stream, &format!("LYRICS {}", wire.len())).is_err()
+                            || stream.write_all(&wire).is_err()
+                            || stream.flush().is_err()
+                        {
+                            break;
+                        }
+                        lyrics_cleared = false;
+                    }
                 }
 
                 if let Some(props) = fetched_props {
@@ -1358,6 +1955,11 @@ fn main() {
                     if send_line(&mut stream, "COVER 0").is_err() { break; }
                     cover_cleared = true;
                 }
+                if !lyrics_cleared {
+                    if send_line(&mut stream, "LYRICS 0").is_err() { break; }
+                    lyrics_cleared = true;
+                }
+                lyrics.clear();
                 last_thumb_hash = 0;
                 last_meta_key.clear();
                 last_track_key.clear();
@@ -1458,6 +2060,34 @@ mod tests {
         assert!(matches_device("Headphones", "phones"));
         assert_eq!(format_mix(44100), "Windows Mix 44.1K");
         assert_eq!(format_mix(192000), "Windows Mix 192K");
+    }
+
+    #[test]
+    fn test_lrc_parser_and_json_unescape() {
+        let json = r#"{"duration":248.5,"syncedLyrics":"[00:12.34] Hello \"World\" \u266A\n[00:15.5][01:02.005] Chorus\n[00:20.00] \n"}"#;
+        let lrc = find_json_string_field(json, "syncedLyrics").unwrap();
+        assert!(lrc.contains("Hello \"World\" ♪"));
+        let wire = String::from_utf8(parse_lrc_to_wire(&lrc)).unwrap();
+        let lines: Vec<&str> = wire.lines().collect();
+        assert_eq!(lines, vec![
+            "12340\tHello \"World\" ♪",
+            "15500\tChorus",
+            "20000\t",
+            "62005\tChorus",
+        ]);
+        let search = r#"[{"duration":180,"syncedLyrics":"[00:01.00] Wrong"},{"duration":247,"syncedLyrics":"[00:02.00] Right"}]"#;
+        assert_eq!(extract_best_synced_from_search(search, 248.0).as_deref(), Some("[00:02.00] Right"));
+    }
+
+    #[test]
+    #[ignore]
+    fn test_lrclib_live_smoke() {
+        let wire = fetch_lrclib_wire("Get Lucky", "Daft Punk", "Random Access Memories", 248_000);
+        let s = String::from_utf8(wire).unwrap();
+        assert!(s.lines().count() > 10, "expected synced lyrics, got: {}", s);
+        for line in s.lines().take(5) {
+            println!("{}", line);
+        }
     }
 
     #[test]

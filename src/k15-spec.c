@@ -71,8 +71,9 @@
 #define SPEC_ON_FLAG "/tmp/k15-spec.on"
 #define FIIO_FONT    "/usr/project/config/fonts/SourceHanSans-Regular.ttc"
 #define FALLBACK_FONT "/usr/data/spotify/font-bold.ttf"
-#define PC_STATE_PATH "/tmp/k15-pc.state"
-#define PC_COVER_PATH "/tmp/k15-pc.jpg"
+#define PC_STATE_PATH  "/tmp/k15-pc.state"
+#define PC_COVER_PATH  "/tmp/k15-pc.jpg"
+#define PC_LYRICS_PATH "/tmp/k15-pc.lrc"
 #define PC_CTL_SOCK   "/tmp/k15-pc-ctl.sock"
 #define USB_ART_SZ   240
 
@@ -148,16 +149,24 @@ typedef struct {
     int can_seek;
     uint64_t at_ms;
     int cover;
+    int lyrics;
 } pc_state_t;
 
 // 3rd metadata row display mode on USB Now Playing (tap row to cycle): 0=Album, 1=Source, 2=Format
 static int g_usb_sub_mode = 0;
-static int g_usb_minimal = 0; // Tap 240x240 cover art to toggle Minimal full-width display mode
+static int g_usb_minimal = 0; // Tap 240x240 cover art to toggle Simplified Lyrics view
 static k15_usb_auto_t g_auto;
 static int g_cancel_release = 0;
 
-static inline int usb_marq_view_w(void) { return g_usb_minimal ? 700 : 336; }
-static inline int usb_rail_w(void)      { return g_usb_minimal ? 712 : 285; }
+// In Simplified Lyrics view, metadata & scrub bar stay on the left (x=271..576)
+// while synced lyrics fill the right side (x=602..1000) at full song-title size (38 px).
+static inline int usb_marq_view_w(void) { return g_usb_minimal ? 305 : 336; }
+static inline int usb_rail_w(void)      { return 285; }
+
+static k15_lrc_line_t g_lrc[K15_MAX_LYRICS_LINES];
+static int g_lrc_count = 0;
+static time_t g_lrc_mtime = 0;
+static ino_t g_lrc_ino = 0;
 
 // Tiny 32x16 blurred ambient backdrop grid (2 KB RAM) built once per album-art change
 #define AMB_W 32
@@ -573,6 +582,48 @@ static void send_pc_ctl(const char *cmd) {
     close(fd);
 }
 
+static void load_pc_lyrics(void) {
+    if (!g_pc.lyrics || !strcmp(g_pc.state, "stopped") || !strcmp(g_pc.state, "none")) {
+        g_lrc_count = 0;
+        g_lrc_mtime = 0;
+        g_lrc_ino = 0;
+        return;
+    }
+    struct stat sb;
+    if (stat(PC_LYRICS_PATH, &sb) != 0 || sb.st_size <= 0 || sb.st_size > 32 * 1024) {
+        g_lrc_count = 0;
+        g_lrc_mtime = 0;
+        g_lrc_ino = 0;
+        return;
+    }
+    if (g_lrc_count > 0 && sb.st_mtime == g_lrc_mtime && sb.st_ino == g_lrc_ino) return;
+
+    FILE *f = fopen(PC_LYRICS_PATH, "r");
+    if (!f) {
+        g_lrc_count = 0;
+        return;
+    }
+    int n = 0;
+    char line[256];
+    while (n < K15_MAX_LYRICS_LINES && fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        char *tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab = '\0';
+        char *end = NULL;
+        unsigned long ms = strtoul(line, &end, 10);
+        if (!end || *end != '\0') continue;
+        g_lrc[n].ms = (uint32_t)ms;
+        k15_utf8_copy_trunc(g_lrc[n].text, sizeof(g_lrc[n].text), tab + 1);
+        n++;
+    }
+    fclose(f);
+    g_lrc_count = n;
+    g_lrc_mtime = sb.st_mtime;
+    g_lrc_ino = sb.st_ino;
+}
+
 static void read_pc_state(uint64_t now, int force) {
     static time_t last_st_mtime = 0;
     static off_t last_st_size = -1;
@@ -589,6 +640,9 @@ static void read_pc_state(uint64_t now, int force) {
             memset(&g_pc, 0, sizeof(g_pc));
             strcpy(g_pc.state, "none");
             g_usb_art_ok = 0;
+            g_lrc_count = 0;
+            g_lrc_mtime = 0;
+            g_lrc_ino = 0;
             if (g_seek_dragging) g_cancel_release = 1;
             g_seek_dragging = 0;
             g_seek_hold_until_ms = 0;
@@ -634,9 +688,12 @@ static void read_pc_state(uint64_t now, int force) {
             else if (strcmp(k, "seek") == 0) g_pc.can_seek = atoi(v) ? 1 : 0;
             else if (strcmp(k, "at") == 0) g_pc.at_ms = strtoull(v, NULL, 10);
             else if (strcmp(k, "cover") == 0) g_pc.cover = atoi(v);
+            else if (strcmp(k, "lyrics") == 0) g_pc.lyrics = atoi(v);
         }
         fclose(f);
     }
+
+    load_pc_lyrics();
 
     uint64_t new_th = pc_track_identity_hash();
     if (!g_pc.can_seek || new_th != prev_th || strcmp(g_pc.state, "none") == 0 || strcmp(g_pc.state, "stopped") == 0) {
@@ -1711,6 +1768,110 @@ static void draw_text_clipped(uint32_t *buf, float px_h, int x, int y, int max_w
     draw_text(buf, &f_sys, px_h, x, y, out, col, a);
 }
 
+// UTF-8 word-wrapping helper (up to 2 lines; clips line 2 gracefully with "..." if needed)
+static void draw_text_wrapped_2(uint32_t *buf, float px_h, int x, int y_single,
+                                int y_line1, int y_line2, int max_w,
+                                const char *s, uint32_t col, int a) {
+    if (!f_sys.ok || !s || !*s) return;
+    if (measure_text(&f_sys, px_h, s) <= max_w) {
+        draw_text(buf, &f_sys, px_h, x, y_single, s, col, a);
+        return;
+    }
+    float scale = stbtt_ScaleForPixelHeight(&f_sys.info, px_h);
+    float cx = 0.0f;
+    int prev = 0;
+    const char *p = s;
+    const char *last_sp = NULL;
+    const char *cut = s;
+    while (*p) {
+        const char *before = p;
+        int cp = utf8_next(&p);
+        float kern = prev ? stbtt_GetCodepointKernAdvance(&f_sys.info, prev, cp) * scale : 0.0f;
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&f_sys.info, cp, &adv, &lsb);
+        float nx = cx + kern + adv * scale;
+        if (nx > (float)max_w) {
+            cut = (last_sp && last_sp > s) ? last_sp : before;
+            break;
+        }
+        if (cp == ' ') last_sp = before;
+        cx = nx;
+        cut = p;
+        prev = cp;
+    }
+    size_t n1 = (size_t)(cut - s);
+    char l1[264];
+    if (n1 >= sizeof(l1)) n1 = sizeof(l1) - 1;
+    memcpy(l1, s, n1);
+    l1[n1] = '\0';
+    while (n1 > 0 && l1[n1 - 1] == ' ') l1[--n1] = '\0';
+    draw_text(buf, &f_sys, px_h, x, y_line1, l1, col, a);
+
+    const char *rest = cut;
+    while (*rest == ' ') rest++;
+    if (*rest) {
+        draw_text_clipped(buf, px_h, x, y_line2, max_w, rest, col, a);
+    }
+}
+
+static uint32_t usb_current_pos_ms(uint64_t now) {
+    int playing = (strcmp(g_pc.state, "playing") == 0);
+    uint32_t pos_ms = g_pc.position_ms;
+    if (g_seek_dragging) {
+        pos_ms = g_seek_drag_ms;
+    } else if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
+        uint32_t rate = (g_pc.rate_milli >= 250 && g_pc.rate_milli <= 4000) ? g_pc.rate_milli : 1000u;
+        uint64_t adv = (uint64_t)pos_ms + ((now - g_pc.at_ms) * (uint64_t)rate) / 1000ULL;
+        pos_ms = (g_pc.duration_ms > 0 && adv > g_pc.duration_ms) ? g_pc.duration_ms : (uint32_t)adv;
+    }
+    return pos_ms;
+}
+
+static void usb_draw_lyrics_region(uint64_t now) {
+    if (!g_usb_minimal) return;
+    uint32_t hairline = cur_is_light ? lerp_rgb(cur_bg, 0x000000u, 0.14f)
+                                     : lerp_rgb(cur_bg, 0xFFFFFFu, 0.12f);
+    uint32_t col_cur  = cur_is_light ? 0x14181Cu : 0xF2F6FAu;
+    uint32_t col_next = cur_is_light ? 0x586068u : 0x8E969Eu;
+
+    usb_fill_bg_rect(canvas, 586, 50, SCR_W - 586, SCR_H - 50);
+    fill_rect(canvas, 586, 58, 1, 168, hairline, 255);
+
+    int playing = (strcmp(g_pc.state, "playing") == 0);
+    int active  = (playing || strcmp(g_pc.state, "paused") == 0);
+    if (!active) {
+        fb_damage_rect(586, 50, SCR_W - 586, SCR_H - 50);
+        return;
+    }
+
+    const int lx = 602;
+    const int lw = 398;
+    if (g_lrc_count <= 0) {
+        draw_text_clipped(canvas, 22.0f, lx, 126, lw, "No synced lyrics", col_next, 165);
+        fb_damage_rect(586, 50, SCR_W - 586, SCR_H - 50);
+        return;
+    }
+
+    uint32_t pos_ms = usb_current_pos_ms(now);
+    int idx = k15_lrc_find_idx(g_lrc, g_lrc_count, pos_ms);
+
+    // Active line rendered at exact song-title font size (38 px), word-wrapped up to 2 lines
+    if (idx >= 0 && g_lrc[idx].text[0] != '\0') {
+        draw_text_wrapped_2(canvas, 38.0f, lx, 82, 60, 104, lw, g_lrc[idx].text, col_cur, 255);
+    } else {
+        draw_text(canvas, &f_sys, 32.0f, lx, 84, "•  •  •", col_next, 185);
+    }
+
+    // Upcoming next non-empty line preview softly below
+    int next_i = (idx < 0) ? 0 : (idx + 1);
+    while (next_i < g_lrc_count && g_lrc[next_i].text[0] == '\0') next_i++;
+    if (next_i < g_lrc_count) {
+        draw_text_wrapped_2(canvas, 22.0f, lx, 166, 160, 188, lw, g_lrc[next_i].text, col_next, 190);
+    }
+
+    fb_damage_rect(586, 50, SCR_W - 586, SCR_H - 50);
+}
+
 // Pixel-faithful stock-FiiO USB Now Playing region renderers (measured from stock screen.png)
 static int usb_art_fading(uint64_t now) {
     return (g_usb_art_ok && g_usb_art_prev_ok && g_art_fade_start_ms > 0 &&
@@ -1899,7 +2060,8 @@ static void render_usb_now_playing(uint64_t now) {
     }
 
     usb_draw_progress_region(now);
-    usb_draw_buttons_region();
+    if (g_usb_minimal) usb_draw_lyrics_region(now);
+    else usb_draw_buttons_region();
     fb_damage_full();
     g_usb_canvas_ready = 1;
 }
@@ -1945,9 +2107,9 @@ static void handle_usb_tap(int x, int y) {
         return;
     }
     // Both taps and drags on the rail are committed by the touch release path.
-    // In Minimal mode, tapping anywhere on the right pane reveals full controls
+    // In Simplified Lyrics view, tapping the right lyrics pane reveals full controls
     if (g_usb_minimal) {
-        if (x >= 620 && y >= TOPBAR_H) {
+        if (x >= 590 && y >= TOPBAR_H) {
             g_usb_minimal = 0;
             g_ui_dirty = 1;
         }
@@ -2325,8 +2487,9 @@ int main(int argc, char **argv) {
                 if (strcmp(g_pc.state, "playing") == 0 && g_marq_w > usb_marq_view_w())
                     marq_calc_offset(t_pre, 1, &marq_moving);
                 int art_fade = usb_art_fading(t_pre);
+                int lrc_live = (g_usb_minimal && g_lrc_count > 0 && strcmp(g_pc.state, "playing") == 0);
                 poll_ms = (g_seek_dragging || art_fade || prev_vol_active) ? 25
-                        : (marq_moving ? 40 : 120);
+                        : (marq_moving ? 40 : (lrc_live ? 80 : 120));
             } else if (fft_silent && !prev_vol_active) {
                 poll_ms = 80;
             } else {
@@ -2456,6 +2619,7 @@ int main(int argc, char **argv) {
                                     g_seek_drag_ms = ms;
                                     if (g_usb_canvas_ready && !(g_vol_val >= 0 && now < g_vol_until_ms)) {
                                         usb_draw_progress_region(now);
+                                        if (g_usb_minimal) usb_draw_lyrics_region(now);
                                         fb_present_damaged(canvas);
                                     } else {
                                         g_ui_dirty = 1;
@@ -2642,6 +2806,7 @@ int main(int argc, char **argv) {
                 static int last_marq_off = -1;
                 static uint32_t last_prog_key = 0xFFFFFFFFu;
                 static int last_art_fade_step = -1;
+                static int last_lrc_idx = -2;
 
                 int seek_expired = (g_seek_hold_until_ms != 0 && now >= g_seek_hold_until_ms);
                 if (seek_expired) g_seek_hold_until_ms = 0;
@@ -2653,16 +2818,13 @@ int main(int argc, char **argv) {
                 marq_prepare_title(title, now);
                 int m_off = marq_calc_offset(now, playing, NULL);
 
-                uint32_t pos_ms = g_pc.position_ms;
-                if (g_seek_dragging) pos_ms = g_seek_drag_ms;
-                else if (playing && g_pc.at_ms > 0 && now > g_pc.at_ms) {
-                    uint32_t rate = (g_pc.rate_milli >= 250 && g_pc.rate_milli <= 4000) ? g_pc.rate_milli : 1000u;
-                    uint64_t adv = (uint64_t)pos_ms + ((now - g_pc.at_ms) * (uint64_t)rate) / 1000ULL;
-                    pos_ms = (g_pc.duration_ms > 0 && adv > g_pc.duration_ms) ? g_pc.duration_ms : (uint32_t)adv;
-                }
+                uint32_t pos_ms = usb_current_pos_ms(now);
                 uint32_t prog_key = g_seek_dragging ? (pos_ms / 100u) : (pos_ms / 1000u);
+                int lrc_idx = (g_usb_minimal && g_lrc_count > 0)
+                            ? k15_lrc_find_idx(g_lrc, g_lrc_count, pos_ms)
+                            : -2;
 
-                // Static metadata hash (excludes marquee offset & second tick so those use dirty-rect updates!)
+                // Static metadata hash (excludes marquee offset, second tick & lyric line index)
                 uint64_t sh = 14695981039346656037ULL;
                 sh = fnv_str(sh, g_pc.state);
                 sh = fnv_str(sh, g_pc.title);
@@ -2677,6 +2839,8 @@ int main(int argc, char **argv) {
                 sh = fnv_bytes(sh, &g_pc.duration_ms, sizeof(g_pc.duration_ms));
                 sh = fnv_bytes(sh, &g_usb_art_ok, sizeof(g_usb_art_ok));
                 sh = fnv_bytes(sh, &g_usb_art_ino, sizeof(g_usb_art_ino));
+                sh = fnv_bytes(sh, &g_lrc_count, sizeof(g_lrc_count));
+                sh = fnv_bytes(sh, &g_lrc_ino, sizeof(g_lrc_ino));
                 sh = fnv_bytes(sh, g_ui_c1, sizeof(g_ui_c1));
                 sh = fnv_bytes(sh, g_ui_c2, sizeof(g_ui_c2));
                 sh = fnv_bytes(sh, &vol_active, sizeof(vol_active));
@@ -2696,6 +2860,7 @@ int main(int argc, char **argv) {
                     last_marq_off = m_off;
                     last_prog_key = prog_key;
                     last_art_fade_step = fade_step;
+                    last_lrc_idx = lrc_idx;
                     last_topbar_sync_ms = now;
                     last_draw_ms = now;
                     render_usb_now_playing(now);
@@ -2709,10 +2874,15 @@ int main(int argc, char **argv) {
                         usb_draw_art_region(now);
                         any_dirty = 1;
                     }
-                    // Only the title intersects the composited HUD. Rebuild it on dismissal.
+                    // Title & lyrics pane intersect the composited HUD; rebuild cleanly on dismissal.
                     if (!vol_active && m_off != last_marq_off) {
                         last_marq_off = m_off;
                         usb_draw_title_region(now);
+                        any_dirty = 1;
+                    }
+                    if (!vol_active && g_usb_minimal && lrc_idx != last_lrc_idx) {
+                        last_lrc_idx = lrc_idx;
+                        usb_draw_lyrics_region(now);
                         any_dirty = 1;
                     }
                     if (prog_key != last_prog_key) {

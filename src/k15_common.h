@@ -152,4 +152,31 @@ static inline int k15_usb_seek_hit(int x, int y, int width) {
     return x >= 258 && x < 258 + width + 25 && y >= 191 && y < 238;
 }
 
+#define K15_MAX_LYRICS_LINES 256
+#define K15_LYRIC_TEXT_MAX   160
+
+typedef struct {
+    uint32_t ms;
+    char text[K15_LYRIC_TEXT_MAX];
+} k15_lrc_line_t;
+
+// Find the active synced lyric index for pos_ms (returns -1 before the first line).
+// Uses a 150 ms lead so lines snap crisply on the vocal downbeat.
+static inline int k15_lrc_find_idx(const k15_lrc_line_t *lines, int count, uint32_t pos_ms) {
+    if (!lines || count <= 0) return -1;
+    uint32_t t = (pos_ms <= UINT32_MAX - 150u) ? (pos_ms + 150u) : UINT32_MAX;
+    if (t < lines[0].ms) return -1;
+    int lo = 0, hi = count - 1, ans = 0;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (lines[mid].ms <= t) {
+            ans = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return ans;
+}
+
 #endif // K15_COMMON_H
