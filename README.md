@@ -77,7 +77,7 @@ Rendered by K15+ v1.4.1 at the K15's native 1020 × 240 resolution using sample 
 
 **New to Git/PowerShell?** Follow the plain-English **[Step-by-Step Install Guide](docs/INSTALL.md)** instead.
 
-Already have Git and Python 3.10+ installed? Clone the repo and replace `YOUR_K15_IP` with the IP shown in **Settings → Network** on your K15:
+Already have Git and Python 3.10+ installed? Clone the repo and replace `YOUR_K15_IP` with the IP shown in **Settings → About K15** (or in the **FiiO Control** app):
 
 ```sh
 git clone https://github.com/Bepsiii/fiio-k15-plus.git

@@ -10,8 +10,8 @@ This guide assumes **zero coding or Linux experience**. Everything runs from a n
 
 ## Step 1 — Find your K15's IP address
 
-On the FiiO K15's touchscreen:
-1. Open **Settings → Network**.
+On the FiiO K15's touchscreen (or in the **FiiO Control** phone app, which detects the K15 over Wi-Fi/LAN and displays its IP):
+1. On the K15, open **Settings → About K15** (or check the **FiiO Control** app).
 2. Write down the IP address shown there (it will look something like `192.168.1.50` or `10.0.0.25`).
 3. *(Optional tip)* In your router's settings, giving the K15 a **DHCP reservation / static IP** makes life easier so the IP never changes later.
 

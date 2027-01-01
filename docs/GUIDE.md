@@ -13,7 +13,7 @@ Skim [Security & privacy](../SECURITY.md) first. Everything here targets stock K
 
 | What you need | Details |
 |---|---|
-| **FiiO K15** | Connected to your home network. Grab its IP from **Settings → Network**, and turn the physical volume down before your first test. |
+| **FiiO K15** | Connected to your home network. Grab its IP from **Settings → About K15** (or the **FiiO Control** app), and turn the physical volume down before your first test. |
 | **Build machine** | Git, Python 3.10+ (`pip` + `venv`), and internet access to grab build dependencies. Run commands from the repo root. |
 | **Windows host** | PowerShell + `python` on `PATH`. `build.ps1` accepts `-ZigPath`, checks `PATH` and its local tools folder, or downloads Zig (`0.17.1` matches CI). |
 | **Linux / macOS host** | Bash, Zig `0.17.1` on `PATH`, `python3`, `curl`, and `unzip`. Run the `.sh` scripts with `bash`. |
