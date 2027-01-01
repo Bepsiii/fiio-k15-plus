@@ -4,7 +4,7 @@
 
 An unofficial companion mod for the **FiiO K15** that adds standalone Spotify Connect, a 50 fps stereo FFT visualiser, album-art ambient lighting (knob LEDs + Govee LAN), a lightweight on-device web configurator, and a Windows USB DAC companion with synced lyrics — all running in userspace without flashing firmware or modifying FiiO's system files.
 
-[Features](#features) · [Screenshots](#screenshots) · [Quick start](#quick-start) · [User guide](docs/GUIDE.md) · [Troubleshooting](docs/GUIDE.md#troubleshooting) · [K15 notes](docs/FINDINGS.md) · [Technical reference](docs/TECHNICAL.md)
+[Features](#features) · [Screenshots](#screenshots) · [Install guide](docs/INSTALL.md) · [Q&A](#qa) · [User guide](docs/GUIDE.md) · [Troubleshooting](docs/GUIDE.md#troubleshooting) · [Technical reference](docs/TECHNICAL.md)
 
 > [!WARNING]
 > **Hobby project / use at your own risk.**
@@ -75,9 +75,9 @@ Rendered by K15+ v1.4.1 at the K15's native 1020 × 240 resolution using sample 
 
 ## Quick start
 
-You'll need a FiiO K15 on your home network, Git, and Python 3.10+ (with `venv`). Spotify Connect requires Spotify Premium. For the native Windows USB companion, install Rust/Cargo and the MSVC build tools (or use the PowerShell fallback — see the [user guide](docs/GUIDE.md#installation)).
+**New to Git/PowerShell?** Follow the plain-English **[Step-by-Step Install Guide](docs/INSTALL.md)** instead.
 
-Clone the repo and replace `YOUR_K15_IP` with the IP shown in **Settings → Network** on your K15:
+Already have Git and Python 3.10+ installed? Clone the repo and replace `YOUR_K15_IP` with the IP shown in **Settings → Network** on your K15:
 
 ```sh
 git clone https://github.com/Bepsiii/fiio-k15-plus.git
@@ -117,11 +117,50 @@ bash deploy.sh status
 - **Lights:** Tap **Lights** from the spectrum or USB screen, hit **Scan**, and toggle the lights you want synced.
 - **Web configurator:** Open `http://YOUR_K15_IP:15444` in any browser on your LAN to tweak UI options, lyric offset, knob modes, and Govee light aliases/roles without touching ADB.
 
+## Q&A
+
+### Does K15+ touch my normal USB audio signal or degrade sound quality?
+**No — not at all.** In USB DAC mode, your PC's audio goes directly over the USB cable into the K15's USB receiver and dual AK4497S DACs completely untouched. The Windows companion (`k15-pc-sync`) never sits in your audio path — it only reads Windows' "Now Playing" metadata (SMTC) and, *only while the FFT screen is open*, listens to a read-only Windows WASAPI loopback copy to send spectrum bars over Wi-Fi/Ethernet.
+
+In standalone Spotify Connect mode, `librespot` decodes 320 kbps Ogg Vorbis to native 24-bit `S24_3LE` PCM, and `k15-vumeter` copies every single PCM byte straight through to ALSA `hw:0,4` untouched — zero resampling, zero software DSP, zero extra volume scaling.
+
+### Why run in userspace / RAM instead of flashing custom firmware?
+Two big reasons: **safety** and **future FiiO firmware updates**.
+- **Zero brick risk & 100% reversible:** K15+ never touches firmware partitions, the root filesystem, boot scripts, or FiiO's `mq_ui` / `mq_player` binaries. All runtime state, caches, logs, and spectrum buffers live in RAM (`/tmp` and `/dev/shm`), and our binaries sit isolated in `/usr/data/spotify/`. Rebooting the K15 stops K15+ immediately; running `uninstall` wipes it back to factory stock.
+- **Safe across official FiiO updates:** Because nothing in the firmware or boot sequence is modified, you can install official FiiO OTA/local firmware updates normally without getting stuck on a modded firmware image. *(Note: if a future FiiO firmware changes internal UI logs, framebuffer layout, or device drivers, K15+ itself may need an update to match — meanwhile your stock K15 keeps working fine!)*
+
+### How much of the K15's CPU, RAM, and flash storage does it use?
+Very little — the whole suite was tuned for 24/7 operation on the K15's 128 MB RAM (~117 MB usable):
+- **RAM:** Measured live on v159, `k15-spotbridge` (bridge + IR + PC server + lighting + embedded web configurator) uses **~420 KB**, `k15-spec` (screen renderer) uses **~1.8 MB**, and `librespot` uses **~9.7 MB** — leaving **~52 MB of free available RAM** on the K15.
+- **CPU:** **~0% idle CPU.** The FFT math stops completely when the spectrum screen is closed, the web server sleeps in `poll()` until a browser connects, and screen updates use per-page dirty rectangles so only changed regions repaint.
+- **Flash/NAND endurance:** `librespot`'s audio cache is disabled, its offline cache is symlinked into RAM (`/tmp`, auto-pruned past 30 min / 1 MB), and logs are size-capped in `/tmp`. The only persistent writes are your Spotify login, `lights.conf`, and 240×240 Spotify cover art (`/usr/data/fiio/cover.jpg`, which stock FiiO already uses).
+
+### How does desktop / PC usage work? Does my PC need to stay on?
+- **For Spotify Connect:** **No — your PC can stay completely off.** Spotify runs directly on the K15's Linux SoC, controlled from your phone/laptop or the K15's touchscreen and IR remote.
+- **For USB DAC mode:** Run the optional Windows companion (`k15-pc-sync.exe`). It's a tiny native Rust app (~1.2 MB `.exe`, zero console window, event-driven so ~0% CPU when idle, ~15–20 MB Windows working set) that auto-starts silently at login and streams track info, cover art, synced lyrics, and on-demand FFT from any Windows player (Spotify Desktop, YouTube/Chrome, TIDAL, Apple Music, VLC, etc.) to the K15 over your LAN.
+
+### Does this affect Roon Ready, AirPlay, Bluetooth, Optical/Coax, or PEQ?
+**No.** FiiO's built-in inputs, PEQ, filters, and Roon Ready daemon are untouched. When Spotify Connect isn't actively playing, it releases `hw:0,4` immediately and stops touching the Streaming UI so Roon Ready and other inputs work normally. (Just pause Roon before hitting Play in Spotify, and vice versa.)
+
+### What if I don't own Govee lights (or don't use Spotify)?
+Everything is modular:
+- **No Govee lights?** Open the Web Configurator (`http://YOUR_K15_IP:15444`) and flip **Enable Govee** off — it disables all Govee traffic and hides it cleanly from both the web UI and the K15's Lights screen.
+- **Only want USB DAC mode (no Spotify)?** Just never connect to the K15 in Spotify — `librespot` sits completely idle in the background while USB Now Playing, Lyrics, FFT, and lighting work normally.
+
+### What happens if the K15 loses power or reboots?
+Because K15+ doesn't modify boot scripts, it won't auto-start after a full K15 reboot. Just run `deploy.ps1 start` (or `bash deploy.sh start`) from your computer — takes ~2 seconds and remembers your Spotify login and `lights.conf` settings.
+
+### Can I disable online lyric lookups or the Web Configurator?
+Yes to both:
+- **Disable lyrics:** Pass `--no-lyrics` to `k15-pc-sync.exe` (see [SECURITY.md](SECURITY.md#lyrics)).
+- **Disable Web Configurator:** Set `web_enable=0` in `/usr/data/spotify/lights.conf` to close port `15444` completely.
+
 ## Docs
 
 | Doc | What's inside |
 |---|---|
-| [User guide](docs/GUIDE.md) | Setup, gestures, Windows flags, Govee setup, `lights.conf`, updates, and troubleshooting |
+| [Step-by-step install guide](docs/INSTALL.md) | Beginner-friendly walkthrough from finding your K15 IP to opening the Web Configurator |
+| [User guide](docs/GUIDE.md) | Gestures, Windows flags, Govee setup, `lights.conf`, updates, and troubleshooting |
 | [K15 notes](docs/FINDINGS.md) | What we figured out on stock v159 and what builds on `aundhe1m`'s earlier work |
 | [Technical reference](docs/TECHNICAL.md) | ABI, clock patch, stock queues, framebuffer layout, audio/FFT, LAN protocol, lighting |
 | [Testing & dev notes](docs/TESTING.md) | Source map, local C/Rust test commands, CI coverage, and hardware test checklist |
