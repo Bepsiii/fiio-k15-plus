@@ -1,56 +1,56 @@
 # K15+ for the FiiO K15
 
-[![K15+ CI](https://github.com/Bepsiii/fiio-k15-plus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Bepsiii/fiio-k15-plus/actions/workflows/ci.yml) · [v1.6.2 changes](CHANGELOG.md) · Stock firmware v159 · [MIT](LICENSE)
+[![K15+ CI](https://github.com/Bepsiii/fiio-k15-plus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Bepsiii/fiio-k15-plus/actions/workflows/ci.yml) · [v1.6.2](CHANGELOG.md) · Tested on stock firmware **v159** · [MIT](LICENSE)
 
-Play Spotify straight from the K15 with your PC off, or give the USB DAC screen album art, touch controls and synced lyrics from Windows. Both modes include a stereo spectrum visualiser and lighting that follows the artwork.
+Play Spotify straight on the FiiO K15 with your PC off, or upgrade USB DAC mode with album art, touch controls, and synced lyrics from Windows — plus a 50 fps stereo FFT visualiser, artwork-matched lighting, and a lightweight web configurator, all running in userspace without flashing firmware.
 
-![USB Now Playing with original Northern Lights artwork, track details, seek bar and playback controls](docs/screenshots/usb-now-playing.png)
+![USB Now Playing with Northern Lights sample artwork, track details, seek bar and playback controls](docs/screenshots/usb-now-playing.png)
 
-**[Install K15+](docs/INSTALL.md)** · [Features](#features) · [Screenshots](#screenshots) · [Quick start](#quick-start) · [Q&A](#qa) · [Troubleshooting](docs/GUIDE.md#troubleshooting) · [Technical notes](docs/TECHNICAL.md)
+**[Install guide](docs/INSTALL.md)** · [Features](#features) · [Screenshots](#screenshots) · [Quick start](#quick-start) · [Q&A](#qa) · [Troubleshooting](docs/GUIDE.md#troubleshooting) · [Technical reference](docs/TECHNICAL.md)
 
 > [!IMPORTANT]
-> **Turn the volume down before first playback.** Use a trusted home network. The LAN controls have no login or encryption. Read [Security and privacy](SECURITY.md) before installing.
+> **Start with the volume low** and only run K15+ on a trusted home network (its LAN controls have no login or encryption — skim [SECURITY.md](SECURITY.md) first).
 >
-> K15+ is an unofficial hobby project, provided as-is without warranty or affiliation with FiiO, Spotify or Govee. It runs in userspace without flashing firmware. A full reboot stops it.
+> K15+ is an unofficial hobby project provided as-is with no warranty, and isn't affiliated with FiiO, Spotify, or Govee. It runs entirely in userspace without flashing firmware, so a full reboot stops it cleanly.
 
 ## Features
 
-| | Spotify Connect | USB DAC with Windows |
+| | Spotify Connect (on the K15) | USB DAC (with Windows companion) |
 |---|---|---|
-| **What you need** | Spotify Premium and a network connection | A USB cable, the Windows companion and a LAN connection |
-| **Playback** | Pick **FiiO K15** in Spotify. Your PC can stay off. | Windows sends audio over USB. The companion sends screen data over the LAN. |
-| **Now Playing** | FiiO's Streaming screen with artwork and progress | Scrolling titles, artwork crossfades and an optional blurred backdrop |
-| **Controls** | Touch, seek and the FiiO IR remote | Touch, drag-to-seek and IR where the Windows app supports them |
-| **Lyrics** | Unavailable on the stock Streaming screen | Simple mode shows the current and next lines as you play or scrub |
-| **Visuals** | Stock VU meters and 50 fps stereo FFT | On-demand stereo FFT from Windows loopback |
-| **Lighting** | Six knob LEDs and up to eight Govee lights | The same lighting options using artwork from Windows |
+| **What you need** | Spotify Premium + home Wi-Fi/Ethernet | Normal USB cable + Windows companion on the same LAN |
+| **Playback** | Pick **FiiO K15** in Spotify — streams right on the DAC with your PC off | Normal USB audio from Windows; companion handles screen data over LAN |
+| **Now Playing** | FiiO's stock Streaming screen with cover art and progress | Scrolling titles, artwork crossfades, and an optional blurred backdrop |
+| **Controls** | Stock touch buttons, seek slider, and FiiO IR remote | Touch controls, drag-to-seek, and FiiO IR remote (where supported by your app) |
+| **Lyrics** | Not available on FiiO's stock Streaming screen | **Simple mode** shows live synced lyrics + next line (updates while scrubbing) |
+| **Visuals** | Stock dual analog VU meters + 50 fps stereo FFT | On-demand 50 fps stereo FFT from Windows loopback |
+| **Lighting** | 6 front knob LEDs + up to 8 Govee LAN room lights | Same knob LEDs + Govee sync driven by your PC's album art |
 
-The Windows companion looks up lyrics on [LRCLIB](https://lrclib.net/) by default, even when Simple mode is closed. Add `-NoLyrics` to the installer to [opt out before first launch](docs/GUIDE.md#launching-without-lyrics).
+> **Heads up on lyrics:** The Windows companion fetches synced lyrics from [LRCLIB](https://lrclib.net/) by default when tracks change, even if Simple mode isn't open. Add `-NoLyrics` to the installer to [turn this off from first launch](docs/GUIDE.md#launching-without-lyrics).
 
 ## Screenshots
 
-These previews use the v1.6.2 renderer at **1020 × 240** with sample artwork, text, lighting and audio data. The K15 supplies the live status bar on the device. The browser preview uses the embedded page with simulated readings.
+Rendered with the v1.6.2 UI at the K15's native **1020 × 240** resolution using sample artwork, text, lighting, and audio data (on the real DAC, FiiO's live status bar sits across the top; the browser preview uses simulated readings).
 
 ### Simple mode
 
-Tap the cover to show lyrics. The plain background is the default. Tap the lyrics to return to the controls, or tap the third line of track details to cycle through album, source and Windows mix format.
+Tap the cover art for synced lyrics on the right and a left-side scrub bar (plain background is the default). Tap the lyrics to bring full controls back, or tap the third metadata line to cycle between album, source app, and Windows mix format.
 
-![Simple mode with a plain background, current and upcoming text, and a left-side scrub bar](docs/screenshots/simple-lyrics.png)
+![Simple mode with a plain background, current and upcoming lyrics, and a left-side scrub bar](docs/screenshots/simple-lyrics.png)
 
 ### Stereo spectrum
 
-Tap the plot to switch between bars and curves. The K15 remembers your choice.
+Tap anywhere on the plot to toggle between split L/R bars and overlaid stereo curves — your choice is saved automatically.
 
 ![Stereo frequency bars and peak indicators](docs/screenshots/fft-bars.png)
 
 ### Lights
 
-Pick **Gradient**, **Split** or **Solid** for the knobs. Assign Primary, Accent, Blend or Auto to each room light. K15+ checks power before sending colour updates and skips lights that are off or unreachable.
+Choose **Gradient**, **Split**, or **Solid** for the front knobs, and set per-light color roles (**Auto**, **Primary**, **Accent**, or **Blend**) for your Govee room lights. K15+ checks live power first and skips any light that is off or unreachable.
 
 ![Knob lighting controls and two sample room lights](docs/screenshots/lights.png)
 
 <details>
-<summary>More display previews · Curves, compact volume and alternative Lights layouts</summary>
+<summary>More display previews — curves, compact volume, and extra Lights layouts</summary>
 
 **Stereo curves**
 
@@ -58,11 +58,11 @@ Pick **Gradient**, **Split** or **Solid** for the knobs. Assign Primary, Accent,
 
 **Compact volume in Simple mode**
 
-![Compact volume display leaving both lyric lines visible](docs/screenshots/simple-volume.png)
+![Compact volume overlay leaving both lyric lines visible](docs/screenshots/simple-volume.png)
 
 **Knob lighting with Govee hidden**
 
-![Centred knob controls with Govee disabled](docs/screenshots/knob-only.png)
+![Centered knob controls with Govee disabled](docs/screenshots/knob-only.png)
 
 **Eight-light layout**
 
@@ -76,20 +76,20 @@ Pick **Gradient**, **Split** or **Solid** for the knobs. Assign Primary, Accent,
 
 ### Web configurator
 
-Open `http://YOUR_K15_IP:15444` on your home network. Choose the stock volume screen, a compact overlay or the top bar. Adjust lyric timing and backdrop strength, preview custom LED colours, manage Govee lights, or check CPU, memory and uptime.
+Open `http://YOUR_K15_IP:15444` from any phone or PC on your home network to switch volume styles (`Stock FiiO` / `Compact` / `Top Bar`), dial in lyric timing and backdrop glow, pick custom static LED colors with a live 6-LED preview, manage Govee lights, or glance at live K15 CPU, RAM, and uptime.
 
 <details>
-<summary>View the web configurator and Color Studio</summary>
+<summary>Preview the web configurator and Color Studio</summary>
 
-![Web configurator with example system readings, playback, display options and six-LED preview](docs/screenshots/web-configurator.png)
+![Web configurator with sample system readings, playback, display options, and 6-LED preview](docs/screenshots/web-configurator.png)
 
 </details>
 
 ## Quick start
 
-For a first installation, follow the **[step-by-step guide](docs/INSTALL.md)**. It covers prerequisites, finding the K15 and checking playback.
+**New to Git or PowerShell?** Follow the plain-English **[step-by-step install guide](docs/INSTALL.md)** instead — it walks through everything from finding your K15's IP to verifying playback.
 
-With Git and Python 3.10+ installed, clone the repo and replace `YOUR_K15_IP` with the IP shown in **Settings → About K15** (or in the **FiiO Control** app):
+Already have Git and Python 3.10+ installed? Clone the repo and swap `YOUR_K15_IP` for the IP shown in **Settings → About K15** (or the **FiiO Control** app):
 
 ```sh
 git clone https://github.com/Bepsiii/fiio-k15-plus.git
@@ -105,7 +105,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy.ps1 install
 powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy.ps1 status
 ```
 
-For the optional Windows companion, install Rust, Visual Studio C++ Build Tools and the Windows SDK. This command also enables automatic startup at login.
+To also install the optional silent Windows USB companion (auto-starts at login; requires Rust, Visual Studio C++ Build Tools, and the Windows SDK for the native `.exe`):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\pc\install-autostart.ps1 -K15Host $env:K15_HOST
@@ -131,38 +131,38 @@ bash deploy.sh status
 
 ## Q&A
 
-### Does K15+ change the audio?
+### Does K15+ touch my audio or degrade sound quality?
 
-**USB DAC** audio still travels directly from Windows to the K15 over USB. The companion reads Windows media controls and uses a WASAPI loopback copy while the spectrum is open. Your player, Windows mixer and DAC settings still determine the output format.
+**USB DAC mode:** Not at all. Audio still goes straight from Windows to the K15 over USB — the companion only reads Windows media info (SMTC) and taps a read-only WASAPI loopback copy *while the FFT screen is open*. Your player, Windows mixer, and DAC settings stay completely in charge of the audio.
 
-**Spotify Connect** uses `librespot` to decode a stream of up to 320 kbps into 24-bit PCM. The `k15-vumeter` tap forwards those PCM bytes unchanged to ALSA `hw:0,4`. The Spotify volume slider can still change software gain before the tap. Start with the K15 volume low.
+**Spotify Connect mode:** `librespot` decodes up to 320 kbps Ogg Vorbis into 24-bit PCM, and `k15-vumeter` passes every PCM byte untouched to ALSA `hw:0,4` (no resampling or extra DSP). Spotify's in-app volume slider still adjusts `librespot`'s software gain if you turn it down, so leave it at 100 and start with the K15 knob low.
 
 ### Do I need the Windows companion?
 
-Only for the extra USB DAC features. Spotify Connect runs on the K15. For USB playback, the companion can [target the K15 audio endpoint or prefer a particular app](docs/GUIDE.md) with `--device k15` and `--app spotify`.
+Only if you want the extra USB DAC screen features. Spotify Connect runs straight on the K15 with your PC off. For USB mode, the companion also supports `--device k15` and `--app spotify` to target your K15 output or prefer a specific player (see the [user guide](docs/GUIDE.md#windows-companion)).
 
 ### Does it affect Roon Ready or other inputs?
 
-K15+ leaves the stock input software, filters and PEQ in place. Spotify and Roon Ready can compete for the same playback device. Stop or disconnect one before starting the other.
+Nope — FiiO's built-in inputs, filters, and PEQ stay untouched. Because Spotify Connect and Roon Ready share the same playback hardware, just stop or disconnect one before starting the other.
 
-### What gets installed, and what happens after a reboot?
+### Why run in userspace instead of flashing custom firmware?
 
-K15+ lives in `/usr/data/spotify/` and uses `/tmp` and `/dev/shm` for runtime data. Spotify artwork also uses FiiO's existing `/usr/data/fiio/cover.jpg`. Firmware partitions and startup scripts stay unchanged.
+Safety and easy updates. Everything lives in `/usr/data/spotify/` with temporary runtime files in RAM (`/tmp` and `/dev/shm`), plus FiiO's existing `/usr/data/fiio/cover.jpg` for Spotify artwork — firmware partitions and startup scripts are never touched.
 
-After a full reboot, run the deploy script with `start`. Use `uninstall` to remove the K15+ directory. The [cleanup guide](SECURITY.md) covers the separate Windows login task. Future firmware changes may require a K15+ update.
+That means a full reboot stops K15+ right away (run `deploy` with `start` to bring it back), `uninstall` wipes `/usr/data/spotify/` cleanly (see [SECURITY.md](SECURITY.md) for removing the separate Windows task), and official FiiO firmware updates won't get tripped up by a modded image (though future FiiO updates may need a K15+ update to match).
 
-### How much memory and storage does it use?
+### How much RAM and storage does it use?
 
-Earlier v159 idle and web checks recorded roughly 0.4 MiB resident for the bridge, 1.8 MiB for the renderer and 9.7 MiB for `librespot`. These are examples. Playback, artwork and other FiiO services affect memory use.
+Very little — on stock v159 during light idle/web use, the bridge sits around ~0.4 MB, the renderer around ~1.8 MB, and `librespot` around ~9.7 MB (actual usage varies with playback, artwork, and active FiiO services).
 
-The bridge samples system readings at most once a second and stops after ten seconds without web requests. Audio caching is disabled. Logs and temporary offline data use RAM. Persistent writes include Spotify credentials and volume, saved settings and changed Spotify covers.
+Web CPU/RAM readings are only sampled while a browser is open (stopping 10 seconds after you close the tab). Audio caching is disabled and logs/offline caches stay in RAM; the only persistent writes are your Spotify login + saved volume, `lights.conf`, and changed 240×240 Spotify covers.
 
-### Can I turn off optional features?
+### Can I turn off features I don't use?
 
-- **Govee** — Switch off **Enable Govee** in the browser to hide the device list and expand the knob controls.
-- **Lyrics** — Use `-NoLyrics` with the Windows installer or `--no-lyrics` with the executable.
-- **Web configurator** — Set `web_enable=0` in `/usr/data/spotify/lights.conf`. The bridge closes the listener and existing web clients when it loads the change.
-- **Spotify** — Leave the K15 unselected in Spotify to use USB features alone. The Spotify service stays idle.
+- **Govee:** Flip **Enable Govee** off in the web configurator to hide Govee controls, stop scans/syncs, and give knob lighting the full width of the Lights screen.
+- **Lyrics:** Pass `-NoLyrics` to `pc\install-autostart.ps1` (or `--no-lyrics` to `k15-pc-sync.exe`).
+- **Web configurator:** Set `web_enable=0` in `/usr/data/spotify/lights.conf` — once reloaded, the bridge closes port `15444` and any active browser connections.
+- **Spotify:** Simply don't pick the K15 in Spotify if you only want USB DAC features — `librespot` just sits idle.
 
 ## Docs
 
@@ -191,6 +191,10 @@ The bridge samples system readings at most once a second and stops after ten sec
 - [DiamondBond/q2-librespot](https://github.com/DiamondBond/q2-librespot) and [librespot](https://github.com/librespot-org/librespot) for the X2000 Spotify Connect build and control/status hooks.
 - [nothings/stb](https://github.com/nothings/stb) for image decoding, JPEG encoding, and TrueType font rendering.
 - [LRCLIB](https://lrclib.net/) for free, keyless synced lyrics.
+
+## Support (optional)
+
+K15+ is completely free and open source — donations are **100% optional** and never required to use any part of it. If it's been useful on your desk and you'd like to buy me a coffee, you can leave a tip on [Ko-fi](https://ko-fi.com/bepsiiiiiiii) *(just an optional tip, never paid support or a warranty)*.
 
 ## License
 

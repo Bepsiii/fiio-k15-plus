@@ -4,12 +4,11 @@
 
 ## v1.6.2
 
-- Apply configuration changes consistently after file edits, browser saves and discovery. Disabling the web configurator closes existing clients as well as the listener.
-- Keep the last good settings on read errors and retry the load. Initialise defaults only for a missing file.
-- Keep forgotten lights out of pending scan results. Bind each browser control to its original device, including legacy IP-only entries.
-- Cancel the entire active gesture when FiiO takes over the volume screen.
-- Reject missing or ambiguous form media types on non-empty POSTs and oversized decoded fields.
-- Add two-process and socket lifecycle tests, refresh the display previews and document the browser settings.
+- **Unified live config reloads:** File edits, browser saves, and background discovery now apply runtime state changes through one shared path, and disabling `web_enable=0` cleanly closes both the listener and any open web clients.
+- **Safer config read handling:** Transient `lights.conf` read errors keep the last good settings and retry instead of resetting to defaults (defaults are only written when the file doesn't exist yet).
+- **Tighter Govee identity & scan reconciliation:** Lamps forgotten during a live scan stay forgotten until a later scan, and every browser Govee edit binds cleanly to its original device (including legacy IP-only entries).
+- **Clean gesture cancel on stock volume handoff:** If FiiO's volume screen pops up mid-gesture, the active touch stroke is cancelled completely so lifting your finger can't trigger an underlying tap or swipe.
+- **Stricter HTTP form parsing, tests & refreshed previews:** Non-empty `POST` requests now require an explicit `application/x-www-form-urlencoded` header (`415` otherwise) and reject oversized decoded fields (`400`); added two-process config + socket shutdown tests and refreshed the gallery screenshots (including knob-only Lights and the web configurator).
 
 ## [v1.6.1](https://github.com/Bepsiii/fiio-k15-plus/compare/v1.6.0...v1.6.1)
 

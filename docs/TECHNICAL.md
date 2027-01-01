@@ -191,9 +191,9 @@ Runs directly inside `k15-spotbridge`'s `poll()` loop with 4 fixed short-lived c
 - `POST /api/scan` — Spawns a short-lived non-blocking forked Govee scan / status worker over a pipe (`409` if `govee_ui=0`)
 - `POST /api/ctl` — Queues validated `p`, `n`, or `b` transport commands (returns `409` when no active controllable playback source is available)
 
-All `POST` requests need `X-K15: 1`. Requests with a non-empty body require one `Content-Type: application/x-www-form-urlencoded` header. Missing or unsupported media types return `415`. Duplicate content types, duplicate content lengths, transfer encoding, invalid escapes and oversized decoded fields return `400`. Bodies over 1024 bytes return `413`. The custom header limits cross-origin browser submissions and provides no authentication.
+All `POST` requests require `X-K15: 1` (limiting cross-origin browser submissions, though not providing LAN authentication), and non-empty bodies must include a single `Content-Type: application/x-www-form-urlencoded` header (missing or unsupported types return `415`). Duplicate `Content-Type` / `Content-Length` headers, `Transfer-Encoding`, malformed percent-escapes, and oversized decoded fields return `400`, while bodies over 1024 bytes return `413`.
 
-The bridge checks `lights.conf` every 200 ms and applies the same runtime changes after a web transaction or discovery merge. A successful load of `web_enable=0` closes the listening socket and clients. A read error preserves the previous configuration and leaves the revision pending for retry. At startup the web listener stays closed if the configuration cannot be read or initialised.
+The bridge checks `lights.conf` every 200 ms and runs all runtime updates through the same handler after file edits, browser saves, or Govee discovery. Reloading `web_enable=0` closes both the listening socket and active web clients, transient read errors keep the previous settings and retry cleanly, and startup leaves the web listener closed if the config can't be read or initialized.
 
 ## Supervision & flash/RAM care
 
