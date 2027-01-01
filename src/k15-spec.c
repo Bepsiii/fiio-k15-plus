@@ -1750,9 +1750,7 @@ static void poll_govee_bg_job(void) {
         if (r > 0) {
             g_scan_rx_got += (size_t)r;
             if (g_scan_rx_got >= sizeof(rx_buf)) {
-                int saved = 0;
-                govee_apply_scan_msg(&g_lcfg, &rx_buf, &saved);
-                if (saved) stat(LIGHTS_CFG_PATH, &g_cfg_stat);
+                govee_apply_scan_msg(&g_lcfg, &rx_buf, NULL);
                 curve_mode = g_lcfg.fft_curve;
                 g_scan_rx_got = 0;
                 close(g_scan_pipe_fd);
@@ -2276,10 +2274,7 @@ static int spec_cfg_mut(lights_cfg_t *fresh, void *ud) {
 }
 
 static void spec_apply_cfg_op(const spec_cfg_op_t *op) {
-    int changed = 0;
-    if (lights_cfg_transact(&g_lcfg, spec_cfg_mut, (void *)op, &changed) == 0 && changed) {
-        stat(LIGHTS_CFG_PATH, &g_cfg_stat);
-    }
+    lights_cfg_transact(&g_lcfg, spec_cfg_mut, (void *)op, NULL);
     curve_mode = g_lcfg.fft_curve ? 1 : 0;
 }
 
@@ -2573,7 +2568,8 @@ int main(int argc, char **argv) {
     if (fb_init() != 0) return 1;
     if (!load_font_mmap(&f_sys, FIIO_FONT))
         load_font_mmap(&f_sys, FALLBACK_FONT);
-    lights_load_cfg(&g_lcfg);
+    lights_cfg_defaults(&g_lcfg);
+    lights_cfg_poll(&g_lcfg, &g_cfg_stat);
     curve_mode = g_lcfg.fft_curve ? 1 : 0;
     build_bg_cache(read_fiio_theme(), 0x252627u);
 
@@ -2612,8 +2608,7 @@ int main(int argc, char **argv) {
     int prev_vol_active = 0;
     int fft_silent = 0;
     uint64_t last_cfg_poll = 0;
-    memset(&g_cfg_stat, 0, sizeof(g_cfg_stat));
-    stat(LIGHTS_CFG_PATH, &g_cfg_stat);
+    int applied_auto_usb = g_lcfg.auto_usb;
 
     while (!g_quit) {
         struct pollfd pfds[3];
@@ -2659,27 +2654,23 @@ int main(int argc, char **argv) {
 
         if (now - last_cfg_poll >= 1000) {
             last_cfg_poll = now;
-            struct stat sb;
-            if (!stat(LIGHTS_CFG_PATH, &sb) &&
-                (sb.st_ino != g_cfg_stat.st_ino || sb.st_size != g_cfg_stat.st_size ||
-                 sb.st_mtim.tv_sec != g_cfg_stat.st_mtim.tv_sec ||
-                 sb.st_mtim.tv_nsec != g_cfg_stat.st_mtim.tv_nsec)) {
-                lights_cfg_t cfg;
-                if (!lights_load_cfg(&cfg)) {
-                    for (int i = 0; i < cfg.govee_count; ++i) {
-                        govee_dev_t *g = &cfg.govee[i];
-                        int old = govee_find_match_idx(&g_lcfg, g->id, g->ip);
-                        if (old >= 0 && !strcmp(g_lcfg.govee[old].ip, g->ip))
-                            g->power_on = g_lcfg.govee[old].power_on;
-                    }
-                    if (!cfg.govee_ui) cancel_govee_bg_scan();
-                    if (cfg.auto_usb != g_lcfg.auto_usb) g_auto = (k15_usb_auto_t){0};
-                    curve_mode = cfg.fft_curve;
-                    g_lcfg = cfg;
-                    g_cfg_stat = sb;
-                    g_ui_dirty = 1;
+            lights_cfg_t cfg;
+            if (lights_cfg_poll(&cfg, &g_cfg_stat)) {
+                for (int i = 0; i < cfg.govee_count; ++i) {
+                    govee_dev_t *g = &cfg.govee[i];
+                    int old = govee_find_match_idx(&g_lcfg, g->id, g->ip);
+                    if (old >= 0 && !strcmp(g_lcfg.govee[old].ip, g->ip))
+                        g->power_on = g_lcfg.govee[old].power_on;
                 }
+                curve_mode = cfg.fft_curve;
+                g_lcfg = cfg;
+                g_ui_dirty = 1;
             }
+        }
+        if (!g_lcfg.govee_ui && g_scan_pipe_fd >= 0) cancel_govee_bg_scan();
+        if (applied_auto_usb != g_lcfg.auto_usb) {
+            g_auto = (k15_usb_auto_t){0};
+            applied_auto_usb = g_lcfg.auto_usb;
         }
         int prev_mode = cur_input_mode;
         tail_poll_vu(&tail, &vu_on, &vu_since_ms);
@@ -2978,8 +2969,9 @@ int main(int argc, char **argv) {
                         g_vol_tb_ok_cnt = 0;
                         if (!g_vol_panned_page0 && fb_pan(0) == 0) {
                             g_vol_panned_page0 = 1;
-                            if (g_seek_dragging) { g_seek_dragging = 0; g_cancel_release = 1; }
-                            if (g_usb_pressed_btn) { g_usb_pressed_btn = 0; g_cancel_release = 1; }
+                            if (stroke_started) g_cancel_release = 1;
+                            g_seek_dragging = 0;
+                            g_usb_pressed_btn = 0;
                         }
                     } else if (g_vol_panned_page0 && (now - g_vol_event_ms) >= 350) {
                         if (++g_vol_tb_ok_cnt >= 2) {

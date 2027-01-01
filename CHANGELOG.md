@@ -2,6 +2,15 @@
 
 [Home](README.md) · [User guide](docs/GUIDE.md) · [GitHub tags](https://github.com/Bepsiii/fiio-k15-plus/tags)
 
+## v1.6.2
+
+- Apply configuration changes consistently after file edits, browser saves and discovery. Disabling the web configurator closes existing clients as well as the listener.
+- Keep the last good settings on read errors and retry the load. Initialise defaults only for a missing file.
+- Keep forgotten lights out of pending scan results. Bind each browser control to its original device, including legacy IP-only entries.
+- Cancel the entire active gesture when FiiO takes over the volume screen.
+- Reject missing or ambiguous form media types on non-empty POSTs and oversized decoded fields.
+- Add two-process and socket lifecycle tests, refresh the display previews and document the browser settings.
+
 ## [v1.6.1](https://github.com/Bepsiii/fiio-k15-plus/compare/v1.6.0...v1.6.1)
 
 - **Transactional `lights.conf` locking & atomic saves:** Added shared `/tmp/k15-cfg.lock` read-modify-write transactions with PID-unique temp files across `k15-spotbridge`, `k15_web.h`, and `k15-spec` so concurrent web and touchscreen edits never clobber one another, and disk write failures return HTTP `500` instead of falsely reporting `Saved`.
@@ -18,7 +27,7 @@
 
 ## [v1.5.0](https://github.com/Bepsiii/fiio-k15-plus/compare/v1.4.1...v1.5.0)
 
-- Added an ultra-lightweight embedded LAN web configurator at `http://<K15_IP>:15444` inside `k15-spotbridge` (zero extra daemons, 0% idle CPU, zero heap allocations, `X-K15: 1` CSRF protection, and `web_enable=0` opt-out).
+- Added an ultra-lightweight embedded LAN web configurator at `http://<K15_IP>:15444` inside `k15-spotbridge` (zero extra daemons, fixed client buffers, `X-K15: 1` CSRF protection, and `web_enable=0` opt-out).
 - Manage display toggles, knob lighting, Govee LAN scanning, live status, color roles, friendly aliases, and forgetting stale lamps right from a phone or PC browser, plus live Now Playing + quick transport controls.
 - Added `simple_default` (open USB straight into Simple Lyrics view) and `lyrics_offset` (`-2000..+2000 ms` timing fine-tune) in `lights.conf` and `k15-spec`.
 

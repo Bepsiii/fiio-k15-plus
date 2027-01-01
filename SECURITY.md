@@ -8,7 +8,7 @@ K15+ is meant for a **trusted home network**. Start with your physical volume lo
 
 As documented in [aundhe1m's K15 notes](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/development.md), stock K15 firmware v159 already exposes unauthenticated root ADB on TCP `5555`. K15+ uses that existing service to deploy and leaves it untouched when stopped.
 
-Don't expose your K15 to untrusted networks or forward any of these ports to the internet. K15+'s companion and web protocols have no login or encryption — anyone on the same LAN can view live status (Now Playing, K15 CPU/RAM, and configured Govee lights while Govee is enabled), change `lights.conf` settings, scan/rename/forget Govee devices, send playback commands, or take over the active companion slot. Only run one PC companion at a time. To turn off the web server completely, set `web_enable=0` in `/usr/data/spotify/lights.conf` (closes TCP `15444` immediately).
+Don't expose your K15 to untrusted networks or forward any of these ports to the internet. K15+'s companion and web protocols have no login or encryption — anyone on the same LAN can view live status (Now Playing, K15 CPU/RAM, and configured Govee lights while Govee is enabled), change `lights.conf` settings, scan/rename/forget Govee devices, send playback commands, or take over the active companion slot. Only run one PC companion at a time. To turn off the web server completely, set `web_enable=0` in `/usr/data/spotify/lights.conf`. The bridge normally checks for edits every 200 ms. On a successful reload it closes TCP `15444` and active web connections.
 
 | Port / Socket | Used for |
 |---|---|

@@ -15,6 +15,8 @@
 #ifndef _WIN32
 #include "k15_fft.h"
 #include "k15_lights.h"
+#include "k15_web.h"
+#include <sys/wait.h>
 #endif
 
 #define CHECK(cond) do { \
@@ -157,8 +159,8 @@ static void test_lights_cfg_transact(void) {
     a.govee_enable = 1;
     a.govee_count = 1;
     strcpy(a.govee[0].id, "DEV-1");
-    strcpy(a.govee[0].ip, "10.0.0.10");
-    strcpy(a.govee[0].sku, "H6000");
+    strcpy(a.govee[0].ip, "192.0.2.10");
+    strcpy(a.govee[0].sku, "TEST-LAMP-0");
     a.govee[0].enabled = 1;
     CHECK(lights_save_cfg_path_unlocked(&a, path) == 0);
     b = a; // stale snapshot held by a second writer
@@ -172,24 +174,79 @@ static void test_lights_cfg_transact(void) {
     // No-op transaction reports changed == 0
     CHECK(lights_cfg_transact_path(&b, path, mut_set_knob_split, NULL, &ch) == 0 && ch == 0);
 
+    // Two processes start with stale copies and edit different fields.
+    int gate[2];
+    CHECK(pipe(gate) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        char start;
+        close(gate[1]);
+        if (read(gate[0], &start, 1) != 1) _exit(2);
+        close(gate[0]);
+        _exit(lights_cfg_transact_path(&a, path, mut_toggle_simple, NULL, NULL) != 0);
+    }
+    close(gate[0]);
+    CHECK(write(gate[1], "x", 1) == 1);
+    close(gate[1]);
+    CHECK(lights_cfg_transact_path(&b, path, mut_disable_govee_ui, NULL, NULL) == 0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(!lights_load_cfg_path(&b, path) && !b.simple_default && !b.govee_ui);
+    b.govee_ui = b.govee_enable = 1;
+
+    // A web transaction may import web_enable=0 without changing a field itself.
+    // Use local socket pairs as test descriptors, never bind a network port.
+    b.web_enable = 0;
+    CHECK(lights_save_cfg_path_unlocked(&b, path) == 0);
+    lights_cfg_t applied = a;
+    CHECK(!lights_cfg_transact_path(&a, path, mut_set_knob_split, NULL, &ch) && ch == 0);
+    CHECK(applied.web_enable && !a.web_enable);
+    k15_web_srv_t web;
+    k15_web_init(&web, 0);
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    web.srv_fd = pair[0];
+    web.clients[0].fd = pair[1];
+    k15_web_apply_cfg(&web, &a, &applied, lights_effects(&applied, &a, web.srv_fd >= 0));
+    CHECK(web.srv_fd == -1 && web.clients[0].fd == -1);
+    CHECK(fcntl(pair[0], F_GETFD) < 0 && fcntl(pair[1], F_GETFD) < 0);
+
+    // A directory fails to open or read as a config. Never publish partial defaults.
+    lights_cfg_t prior = b;
+    CHECK(lights_load_cfg_path(&b, "/tmp") < 0 && !memcmp(&prior, &b, sizeof(b)));
+
     // Raw scan message must NOT resurrect a deleted device, and must discard if govee_ui == 0
     k15_govee_scan_msg_t msg;
     memset(&msg, 0, sizeof(msg));
     msg.full_scan = 1;
-    msg.seen_count = 1;
+    msg.known_count = 1;
+    msg.known[0] = govee_identity(&b.govee[0]);
+    msg.seen_count = 2;
+    msg.seen[1] = b.govee[0]; // forgotten while its reply was in flight
     strcpy(msg.seen[0].id, "DEV-2");
-    strcpy(msg.seen[0].ip, "10.0.0.20");
-    strcpy(msg.seen[0].sku, "H6001");
+    strcpy(msg.seen[0].ip, "192.0.2.20");
+    strcpy(msg.seen[0].sku, "TEST-LAMP-1");
     govee_remove_idx(&b, 0);
     CHECK(lights_save_cfg_path_unlocked(&b, path) == 0);
     CHECK(lights_cfg_transact_path(&b, path, govee_apply_scan_mut, &msg, &ch) == 0 && ch == 1);
     CHECK(b.govee_count == 1 && strcmp(b.govee[0].id, "DEV-2") == 0); // DEV-1 stayed deleted!
 
+    // A stale browser row must not rename a replacement lamp.
+    const char *stale = "idx=0&id=DEV-1&alias=Wrong";
+    k15_web_govee_mut_t edit = { stale, strlen(stale) };
+    CHECK(k15_web_govee_mut(&b, &edit) == -409 && !b.govee[0].alias[0]);
+
+    // A later deliberate scan can find that lamp again.
+    lights_cfg_t later = b;
+    CHECK(govee_reconcile_scan(&later, msg.seen, msg.seen_count, NULL, 0));
+    CHECK(later.govee_count == 2 && !later.govee[1].enabled);
+
     // Disabling govee_ui clears govee_enable and makes subsequent scan reconciliation a no-op
     CHECK(lights_cfg_transact_path(&b, path, mut_disable_govee_ui, NULL, &ch) == 0 && ch == 1);
     CHECK(b.govee_ui == 0 && b.govee_enable == 0);
     strcpy(msg.seen[0].id, "DEV-3");
-    strcpy(msg.seen[0].ip, "10.0.0.30");
+    strcpy(msg.seen[0].ip, "192.0.2.30");
     CHECK(lights_cfg_transact_path(&b, path, govee_apply_scan_mut, &msg, &ch) == 0 && ch == 0);
     CHECK(b.govee_count == 1 && strcmp(b.govee[0].id, "DEV-2") == 0);
 
@@ -208,21 +265,34 @@ static void test_real_govee_id_matching(void) {
     lights_cfg_t cfg;
     lights_cfg_defaults(&cfg);
     cfg.govee_count = 2;
-    strcpy(cfg.govee[0].ip, "10.0.0.10");
+    strcpy(cfg.govee[0].ip, "192.0.2.10");
     strcpy(cfg.govee[0].id, "ID-A");
     cfg.govee[0].enabled = 1;
-    strcpy(cfg.govee[1].ip, "10.0.0.20");
+    strcpy(cfg.govee[1].ip, "192.0.2.20");
     strcpy(cfg.govee[1].id, ""); // legacy entry without ID
 
     // Same ID moved to new DHCP IP -> matches index 0
-    CHECK(govee_find_match_idx(&cfg, "ID-A", "10.0.0.99") == 0);
-    // DIFFERENT ID reusing 10.0.0.10 -> must NOT match index 0!
-    CHECK(govee_find_match_idx(&cfg, "ID-B", "10.0.0.10") == -1);
-    // Legacy entry lacking ID at 10.0.0.20 -> safely migrates on IP match
-    CHECK(govee_find_match_idx(&cfg, "ID-C", "10.0.0.20") == 1);
+    CHECK(govee_find_match_idx(&cfg, "ID-A", "192.0.2.99") == 0);
+    // DIFFERENT ID reusing 192.0.2.10 -> must NOT match index 0!
+    CHECK(govee_find_match_idx(&cfg, "ID-B", "192.0.2.10") == -1);
+    // Legacy entry lacking ID at 192.0.2.20 -> safely migrates on IP match
+    CHECK(govee_find_match_idx(&cfg, "ID-C", "192.0.2.20") == 1);
 }
 
 static void test_lamp_policy(void) {
+    lights_cfg_t prev, next;
+    lights_cfg_defaults(&prev);
+    next = prev;
+    next.web_enable = prev.web_enable = 0;
+    CHECK(lights_effects(&prev, &next, 1).close_web);
+    CHECK(!lights_effects(&prev, &next, 0).close_web);
+    next.knob_mode = KNOB_MODE_SPLIT;
+    CHECK(lights_effects(&prev, &next, 0).led && lights_effects(&prev, &next, 0).govee);
+    prev = next;
+    prev.govee_count = next.govee_count = 1;
+    next.govee[0].power_on = 1;
+    CHECK(!lights_effects(&prev, &next, 0).govee);
+
     lights_cfg_t cfg;
     lights_cfg_defaults(&cfg);
     cfg.govee_count = 1;
@@ -257,10 +327,10 @@ static void test_lamp_policy(void) {
     cfg.govee_count = MAX_GOVEE_DEVS;
     for (int i = 0; i < MAX_GOVEE_DEVS; i++) {
         snprintf(cfg.govee[i].id, sizeof(cfg.govee[i].id), "ID-%d", i);
-        snprintf(cfg.govee[i].ip, sizeof(cfg.govee[i].ip), "10.0.0.%d", 10 + i);
+        snprintf(cfg.govee[i].ip, sizeof(cfg.govee[i].ip), "192.0.2.%d", 10 + i);
         cfg.govee[i].enabled = 1;
     }
-    govee_dev_t intruder = { .id = "ID-NEW", .ip = "10.0.0.10", .sku = "H6000" };
+    govee_dev_t intruder = { .id = "ID-NEW", .ip = "192.0.2.10", .sku = "TEST-LAMP-0" };
     CHECK(govee_reconcile(&cfg, &intruder, 1));
     CHECK(!govee_resolved(&cfg.govee[0]));
     CHECK(cfg.govee_count == MAX_GOVEE_DEVS);
@@ -380,7 +450,7 @@ static void test_web_proto(void) {
 
     // Valid POST with X-K15: 1 + partial body handling
     const char *post_ok =
-        "POST /api/govee HTTP/1.1\r\nx-k15: 1\r\nContent-Length: 43\r\n\r\n"
+        "POST /api/govee HTTP/1.1\r\nx-k15: 1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 43\r\n\r\n"
         "idx=0&role=3&alias=Desk+Strip+%26+Wall%7CNo";
     CHECK(k15_http_parse(post_ok, strlen(post_ok) - 5, &req) == 0);
     CHECK(k15_http_parse(post_ok, strlen(post_ok), &req) == 1);
@@ -436,6 +506,14 @@ static void test_web_proto(void) {
         "POST /api/config HTTP/1.1\r\nX-K15: 1\r\n"
         "Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\nContent-Length: 10\r\n\r\nauto_usb=1";
     CHECK(k15_http_parse(good_ct, strlen(good_ct), &req) == 1);
+
+    const char *missing_ct = "POST /api/config HTTP/1.1\r\nX-K15: 1\r\nContent-Length: 1\r\n\r\nx";
+    const char *dup_ct = "POST /api/config HTTP/1.1\r\nX-K15: 1\r\nContent-Length: 1\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\nContent-Type: text/plain\r\n\r\nx";
+    CHECK(k15_http_parse(missing_ct, strlen(missing_ct), &req) == -415);
+    CHECK(k15_http_parse(dup_ct, strlen(dup_ct), &req) == -400);
+    CHECK(k15_form_get_checked("k=123", 5, "k", val, 4) == 1 && !strcmp(val, "123"));
+    CHECK(k15_form_get_checked("k=1234", 6, "k", val, 4) == -1 && !val[0]);
 
     // Strict percent-decoding rejects truncated escape, bad hex, and NUL byte
     CHECK(k15_form_get_checked("alias=Bad%2", 11, "alias", val, sizeof(val)) == -1);
