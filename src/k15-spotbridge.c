@@ -1136,6 +1136,20 @@ static void pc_drain_socket(uint64_t now) {
     }
 }
 
+// Apply changes from disk, a web transaction or a completed scan uniformly.
+// A transaction can import another writer's edits even when it saves nothing.
+static void apply_lights_cfg(k15_web_srv_t *web, lights_cfg_t *applied, const lights_cfg_t *cfg,
+                             int *led, int *sync) {
+    lights_effects_t effects = lights_effects(applied, cfg, web->srv_fd >= 0);
+    k15_web_apply_cfg(web, cfg, applied, effects);
+    if (effects.led) *led = 1;
+    if (effects.govee) {
+        *sync = cfg->govee_ui && cfg->govee_enable;
+        if (!*sync) cancel_govee_sync();
+    }
+    *applied = *cfg;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
         printf("k15-spotbridge %s\n", K15_PLUS_VERSION);
@@ -1160,17 +1174,13 @@ int main(int argc, char **argv) {
 
     // Load or initialize lights.conf
     lights_cfg_t lcfg;
-    if (lights_load_cfg(&lcfg) != 0) {
-        lights_save_cfg(&lcfg);
+    if (lights_cfg_init(&lcfg) != 0) {
+        // A read failure must not enable a service the owner disabled.
+        lights_cfg_defaults(&lcfg);
+        lcfg.web_enable = lcfg.govee_ui = lcfg.govee_enable = 0;
     }
-    struct stat lcfg_sb;
-    time_t lcfg_mtime = 0;
-    ino_t lcfg_ino = 0;
-    if (stat(LIGHTS_CFG_PATH, &lcfg_sb) == 0) {
-        lcfg_mtime = lcfg_sb.st_mtime;
-        lcfg_ino = lcfg_sb.st_ino;
-    }
-
+    struct stat lcfg_sb = {0};
+    lights_cfg_t applied_cfg = lcfg;
     static k15_web_srv_t web_srv;
     k15_web_init(&web_srv, lcfg.web_enable);
     int initial_custom_push = (lcfg.color_mode == 1) ? 1 : 0;
@@ -1378,43 +1388,14 @@ int main(int argc, char **argv) {
             }
         }
 
-        // 3b. Poll lights.conf mtime/inode every 200 ms (ignore unrelated fft_curve-only edits!)
+        // Only the disk poll advances the observed file revision.
         if (now - last_lcfg_poll >= 200) {
             last_lcfg_poll = now;
-            struct stat sb;
-            if (stat(LIGHTS_CFG_PATH, &sb) == 0 && (sb.st_mtime != lcfg_mtime || sb.st_ino != lcfg_ino)) {
-                lcfg_mtime = sb.st_mtime;
-                lcfg_ino = sb.st_ino;
-                lights_cfg_t prev_lcfg = lcfg;
-                lights_load_cfg(&lcfg);
-                int color_changed = (lcfg.color_mode != prev_lcfg.color_mode ||
-                                     lcfg.custom_c1 != prev_lcfg.custom_c1 ||
-                                     lcfg.custom_c2 != prev_lcfg.custom_c2);
-                int knob_changed = (lcfg.knob_enable != prev_lcfg.knob_enable ||
-                                    lcfg.knob_mode != prev_lcfg.knob_mode || color_changed);
-                int govee_changed = (lcfg.govee_ui != prev_lcfg.govee_ui ||
-                                     lcfg.govee_enable != prev_lcfg.govee_enable ||
-                                     lcfg.knob_mode != prev_lcfg.knob_mode ||
-                                     color_changed ||
-                                     lcfg.govee_count != prev_lcfg.govee_count ||
-                                     memcmp(lcfg.govee, prev_lcfg.govee, sizeof(lcfg.govee)) != 0);
-                if (!lcfg.govee_ui && prev_lcfg.govee_ui) {
-                    k15_web_cancel_scan(&web_srv);
-                    web_srv.govee_pwr_n = 0;
-                    cancel_govee_sync();
-                }
-                if (knob_changed) want_led_refresh = 1;
-                if (govee_changed) {
-                    if (!lcfg.govee_ui || !lcfg.govee_enable) cancel_govee_sync();
-                    else want_govee_refresh = 1;
-                }
-                if (lcfg.web_enable != prev_lcfg.web_enable) {
-                    k15_web_set_enabled(&web_srv, lcfg.web_enable);
-                }
-            }
+            if (lights_cfg_poll(&lcfg, &lcfg_sb))
+                apply_lights_cfg(&web_srv, &applied_cfg, &lcfg, &want_led_refresh, &want_govee_refresh);
         }
 
-        // 3c. Embedded zero-overhead HTTP configurator (TCP :15444)
+        // 3c. Embedded HTTP configurator (TCP :15444)
         {
             uint8_t cust_c1[3] = {
                 (uint8_t)((lcfg.custom_c1 >> 16) & 255u),
@@ -1462,16 +1443,8 @@ int main(int argc, char **argv) {
 
             k15_web_act_t wact;
             k15_web_service(&web_srv, pfds, web_srv_i, web_scan_i, web_cli_i, now, &lcfg, &wctx, &wact);
-            if (wact.cfg_changed) {
-                struct stat nsb;
-                if (stat(LIGHTS_CFG_PATH, &nsb) == 0) {
-                    lcfg_mtime = nsb.st_mtime;
-                    lcfg_ino = nsb.st_ino;
-                }
-            }
-            if (wact.want_led_refresh) want_led_refresh = 1;
-            if (wact.want_govee_cancel) cancel_govee_sync();
-            if (wact.want_govee_refresh) want_govee_refresh = 1;
+            if (wact.cfg_loaded)
+                apply_lights_cfg(&web_srv, &applied_cfg, &lcfg, &want_led_refresh, &want_govee_refresh);
             for (int ci = 0; ci < wact.ctl_n; ci++) {
                 char cstr[2] = { wact.ctl_cmds[ci], '\0' };
                 if (input_mode == 1 && g_pc_fd >= 0) pc_send_cmd(cstr);

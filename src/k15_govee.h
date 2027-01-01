@@ -144,7 +144,20 @@ static inline int govee_resolved(const govee_dev_t *g) {
     return g->ip[0] && strcmp(g->ip, "-") != 0;
 }
 
-static inline int govee_reconcile(lights_cfg_t *cfg, const govee_dev_t *seen, int count) {
+typedef struct {
+    char id[sizeof(((govee_dev_t *)0)->id)];
+    char ip[sizeof(((govee_dev_t *)0)->ip)];
+} govee_identity_t;
+
+static inline govee_identity_t govee_identity(const govee_dev_t *dev) {
+    govee_identity_t key;
+    memcpy(key.id, dev->id, sizeof(key.id));
+    memcpy(key.ip, dev->ip, sizeof(key.ip));
+    return key;
+}
+
+static inline int govee_reconcile_scan(lights_cfg_t *cfg, const govee_dev_t *seen, int count,
+                                       const govee_identity_t *known, int known_count) {
     int changed = 0;
     // Invalidate all conflicts before assigning new addresses, including a full table.
     for (int i = 0; i < cfg->govee_count; ++i) {
@@ -164,7 +177,16 @@ static inline int govee_reconcile(lights_cfg_t *cfg, const govee_dev_t *seen, in
         if (!govee_resolved(d) || !d->id[0]) continue;
         int idx = govee_find_match_idx(cfg, d->id, d->ip);
         if (idx < 0) {
-            if (cfg->govee_count == MAX_GOVEE_DEVS) continue;
+            // Still invalidate conflicts above, but never reinsert a lamp
+            // forgotten while this scan was running. A later scan may add it.
+            int removed = 0;
+            for (int k = 0; k < known_count; ++k) {
+                if (known[k].id[0] ? !strcmp(known[k].id, d->id) : !strcmp(known[k].ip, d->ip)) {
+                    removed = 1;
+                    break;
+                }
+            }
+            if (removed || cfg->govee_count == MAX_GOVEE_DEVS) continue;
             idx = cfg->govee_count++;
             memset(&cfg->govee[idx], 0, sizeof(govee_dev_t));
         }
@@ -178,6 +200,28 @@ static inline int govee_reconcile(lights_cfg_t *cfg, const govee_dev_t *seen, in
         }
     }
     return changed;
+}
+
+static inline int govee_reconcile(lights_cfg_t *cfg, const govee_dev_t *seen, int count) {
+    return govee_reconcile_scan(cfg, seen, count, NULL, 0);
+}
+
+// Compare only settings that affect hardware. Status polls and alias edits
+// must not start another lighting worker.
+typedef struct { int led, govee, close_web; } lights_effects_t;
+static inline lights_effects_t lights_effects(const lights_cfg_t *prev, const lights_cfg_t *next,
+                                              int listening) {
+    int palette = prev->knob_mode != next->knob_mode || prev->color_mode != next->color_mode ||
+                  prev->custom_c1 != next->custom_c1 || prev->custom_c2 != next->custom_c2;
+    int sync = palette || prev->govee_enable != next->govee_enable ||
+               prev->govee_ui != next->govee_ui || prev->govee_count != next->govee_count;
+    for (int i = 0; !sync && i < next->govee_count; ++i) {
+        const govee_dev_t *a = &prev->govee[i], *b = &next->govee[i];
+        sync = a->enabled != b->enabled || a->role != b->role ||
+               strcmp(a->id, b->id) || strcmp(a->ip, b->ip);
+    }
+    return (lights_effects_t){palette || prev->knob_enable != next->knob_enable,
+                              sync, listening && !next->web_enable};
 }
 
 static inline int govee_unique(const lights_cfg_t *cfg, int i) {

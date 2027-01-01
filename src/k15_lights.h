@@ -53,7 +53,8 @@ static inline void lights_cfg_lock_release(int fd) {
     }
 }
 
-static inline int lights_load_cfg_path(lights_cfg_t *cfg, const char *path) {
+static inline int lights_load_cfg_path(lights_cfg_t *out, const char *path) {
+    lights_cfg_t parsed, *cfg = &parsed;
     lights_cfg_defaults(cfg);
     FILE *f = fopen(path, "r");
     if (!f) return -1;
@@ -131,8 +132,10 @@ static inline int lights_load_cfg_path(lights_cfg_t *cfg, const char *path) {
             g->power_on = -1;
         }
     }
-    fclose(f);
+    int failed = ferror(f);
+    if (fclose(f) != 0 || failed) { errno = EIO; return -1; }
     if (!cfg->govee_ui) cfg->govee_enable = 0;
+    *out = parsed;
     return 0;
 }
 
@@ -186,16 +189,30 @@ static inline int lights_save_cfg_path_unlocked(const lights_cfg_t *cfg, const c
     return 0;
 }
 
-static inline int lights_save_cfg_unlocked(const lights_cfg_t *cfg) {
-    return lights_save_cfg_path_unlocked(cfg, LIGHTS_CFG_PATH);
+// Initialise only a genuinely missing file, under the same lock as both writers.
+static inline int lights_cfg_init(lights_cfg_t *cfg) {
+    int fd = lights_cfg_lock_acquire();
+    if (fd < 0) return -1;
+    int rc = lights_load_cfg(cfg);
+    if (rc < 0 && errno == ENOENT) {
+        lights_cfg_defaults(cfg);
+        rc = lights_save_cfg_path_unlocked(cfg, LIGHTS_CFG_PATH);
+    }
+    lights_cfg_lock_release(fd);
+    return rc;
 }
 
-static inline int lights_save_cfg(const lights_cfg_t *cfg) {
-    int lfd = lights_cfg_lock_acquire();
-    if (lfd < 0) return -1;
-    int rc = lights_save_cfg_unlocked(cfg);
-    lights_cfg_lock_release(lfd);
-    return rc;
+// Record only the revision observed BEFORE a successful load. A concurrent
+// atomic rename then causes at most one extra reload, never a missed update.
+static inline int lights_cfg_poll(lights_cfg_t *cfg, struct stat *last) {
+    struct stat sb;
+    if (stat(LIGHTS_CFG_PATH, &sb) < 0 ||
+        (sb.st_ino == last->st_ino && sb.st_size == last->st_size &&
+         sb.st_mtim.tv_sec == last->st_mtim.tv_sec &&
+         sb.st_mtim.tv_nsec == last->st_mtim.tv_nsec)) return 0;
+    if (lights_load_cfg(cfg) < 0) return 0;
+    *last = sb;
+    return 1;
 }
 
 // Locked read-modify-write transaction so concurrent writers (K15 touchscreen + Web UI)
@@ -207,7 +224,13 @@ static inline int lights_cfg_transact_path(lights_cfg_t *cfg, const char *path,
     int lfd = lights_cfg_lock_acquire();
     if (lfd < 0) return -1;
     lights_cfg_t fresh;
-    if (lights_load_cfg_path(&fresh, path) != 0) fresh = *cfg;
+    if (lights_load_cfg_path(&fresh, path) != 0) {
+        if (errno != ENOENT) {
+            lights_cfg_lock_release(lfd);
+            return -1;
+        }
+        fresh = *cfg;
+    }
     // Preserve caller's runtime power_on readings across reload
     for (int i = 0; i < fresh.govee_count; i++) {
         int oi = govee_find_match_idx(cfg, fresh.govee[i].id, fresh.govee[i].ip);
@@ -458,6 +481,9 @@ static inline void govee_query_status(lights_cfg_t *cfg, int wait_ms) {
 // mid-scan can never resurrect it when reconciling in the parent under LIGHTS_CFG_LOCK.
 typedef struct {
     int full_scan;
+    // Identities at scan start, including legacy IP-only entries.
+    int known_count;
+    govee_identity_t known[MAX_GOVEE_DEVS];
     int seen_count;
     govee_dev_t seen[MAX_GOVEE_DEVS];
     int pwr_count;
@@ -536,6 +562,9 @@ static inline void govee_run_scan_msg(const lights_cfg_t *known, int full_scan,
                                       int wait_ms, k15_govee_scan_msg_t *out) {
     memset(out, 0, sizeof(*out));
     out->full_scan = full_scan ? 1 : 0;
+    out->known_count = known->govee_count;
+    for (int i = 0; i < known->govee_count; ++i)
+        out->known[i] = govee_identity(&known->govee[i]);
     int lfd = govee_lock_acquire();
     if (lfd < 0) return;
 
@@ -561,7 +590,7 @@ static inline int govee_apply_scan_mut(lights_cfg_t *fresh, void *ud) {
     const k15_govee_scan_msg_t *msg = (const k15_govee_scan_msg_t *)ud;
     if (!fresh->govee_ui) return 0; // Discard stale results if Govee was disabled mid-scan
     if (msg->full_scan && msg->seen_count > 0) {
-        govee_reconcile(fresh, msg->seen, msg->seen_count);
+        govee_reconcile_scan(fresh, msg->seen, msg->seen_count, msg->known, msg->known_count);
     }
     return 0;
 }

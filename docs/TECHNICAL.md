@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [K15 notes](FINDINGS.md) · [Testing & dev notes](TESTING.md) · [User guide](GUIDE.md)
 
-Architecture and protocol reference for **K15+ v1.6.1** on FiiO K15 **v159**. Platform groundwork by [aundhe1m/fiio-k15-doom](https://github.com/aundhe1m/fiio-k15-doom) ([device.md](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/device.md)).
+Architecture and protocol reference for **K15+ v1.6.2** on FiiO K15 **v159**. Platform groundwork by [aundhe1m/fiio-k15-doom](https://github.com/aundhe1m/fiio-k15-doom) ([device.md](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/device.md)).
 
 ## Runtime overview
 
@@ -176,7 +176,7 @@ Touch actions go from `k15-spec` to `k15-spotbridge` via `/tmp/k15-pc-ctl.sock` 
 
 - **Palette extraction:** 24-bin hue analysis over the decoded 240×240 cover extracts vibrant Primary and Accent colors, scaled by FiiO's `RGB_LEVEL` and crossfaded over ~500 ms.
 - **Knob WS2812 driver:** Writes indices `0..5` to `/dev/ws2812_pwm` via `ioctl 0x8004ef03` (`{index, count=1, r, g, b, pad}`), then latches `/sys/devices/platform/ahb2/134c0000.pwm/` (`config="1 2 2"`, `enable="1"`, 5 ms, `enable="0"`).
-- **Govee LAN & config transactions:** Multicast discovery (`239.255.255.250:4001`, replies on UDP `4002`) runs in a short-lived background child process, returns only raw freshly observed devices (`k15_govee_scan_msg_t`), and reconciles them once in the parent under a shared config lock (`/tmp/k15-cfg.lock`, `lights_cfg_transact`) with PID-unique atomic temp files so concurrent touchscreen/web writes never clobber one another or resurrect forgotten lamps. Color updates run under `/tmp/k15-govee.lock` + generation counter, query live `devStatus` on UDP `4003`, re-check both `govee_ui` and `govee_enable`, and only send `colorwc` when `onOff == 1`.
+- **Govee LAN & config transactions:** Multicast discovery (`239.255.255.250:4001`, replies on UDP `4002`) runs in a short-lived background child process, returns observations and the device identities known at scan start, and merges them under the shared configuration lock. Each writer reloads the latest settings under `/tmp/k15-cfg.lock` and atomically renames a PID-specific temporary file after a successful write. A lamp forgotten during a scan stays forgotten for that scan, even if it replied. A later scan can discover it again. Color updates run under `/tmp/k15-govee.lock` + generation counter, query live `devStatus` on UDP `4003`, re-check both `govee_ui` and `govee_enable`, and only send `colorwc` when `onOff == 1`.
 
 ## Embedded Web Configurator (TCP 15444)
 
@@ -187,11 +187,13 @@ Runs directly inside `k15-spotbridge`'s `poll()` loop with 4 fixed short-lived c
 - `GET /` — Web configurator UI (live K15 CPU/RAM/uptime gauges, Color Studio with 6-LED knob preview + presets, Display/Volume/Govee settings)
 - `GET /api/status` — Live input, CPU %, RAM used/total, uptime, Now Playing info, colors, settings, and Govee devices (JSON; omits Govee devices when `govee_ui=0`)
 - `POST /api/config` — Transactionally updates strictly validated `lights.conf` fields (`knob_enable`, `knob_mode`, `govee_enable`, `govee_ui`, `fft_curve`, `auto_usb`, `ambient_bg`, `simple_default`, `lyrics_offset`, `vol_style`, `color_mode`, `custom_c1`, `custom_c2`), returning `400` on invalid values and `500` if disk save fails
-- `POST /api/govee` — Transactionally updates one Govee slot (`enabled`, `role`, sanitized `alias`, or `action=delete`) with device-ID conflict checking (`409` if disabled or mismatched)
+- `POST /api/govee` — Transactionally updates one Govee slot (`enabled`, `role`, sanitized `alias`, or `action=delete`) using the rendered row’s index and device ID (for legacy entries, an empty ID and matching IP) (`409` if disabled or mismatched)
 - `POST /api/scan` — Spawns a short-lived non-blocking forked Govee scan / status worker over a pipe (`409` if `govee_ui=0`)
 - `POST /api/ctl` — Queues validated `p`, `n`, or `b` transport commands (returns `409` when no active controllable playback source is available)
 
-All `POST` endpoints require `X-K15: 1` (blocks cross-site browser CSRF), valid `HTTP/1.0` or `HTTP/1.1` framing (rejecting duplicate `Content-Length` and `Transfer-Encoding`), `application/x-www-form-urlencoded` (`415` otherwise), and `Content-Length <= 1024`. Setting `web_enable=0` in `lights.conf` closes the listening socket completely.
+All `POST` requests need `X-K15: 1`. Requests with a non-empty body require one `Content-Type: application/x-www-form-urlencoded` header. Missing or unsupported media types return `415`. Duplicate content types, duplicate content lengths, transfer encoding, invalid escapes and oversized decoded fields return `400`. Bodies over 1024 bytes return `413`. The custom header limits cross-origin browser submissions and provides no authentication.
+
+The bridge checks `lights.conf` every 200 ms and applies the same runtime changes after a web transaction or discovery merge. A successful load of `web_enable=0` closes the listening socket and clients. A read error preserves the previous configuration and leaves the revision pending for retry. At startup the web listener stays closed if the configuration cannot be read or initialised.
 
 ## Supervision & flash/RAM care
 

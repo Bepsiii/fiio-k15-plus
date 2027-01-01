@@ -1,5 +1,5 @@
 // k15_web.h: Ultra-lightweight embedded HTTP configurator for K15+ (TCP :15444).
-// Runs inside k15-spotbridge's existing poll() loop: 0 extra daemons, 0% idle CPU, 0 heap allocs.
+// Uses the bridge poll loop, fixed client buffers and demand-driven telemetry.
 
 #ifndef K15_WEB_H
 #define K15_WEB_H
@@ -83,12 +83,9 @@ typedef struct {
     uint8_t art_c2[3];
 } k15_web_ctx_t;
 
-// Result flags returned back to k15-spotbridge main loop when browser mutates config or sends commands
+// A load can import edits that were not part of the browser's request.
 typedef struct {
-    int cfg_changed;
-    int want_led_refresh;
-    int want_govee_refresh;
-    int want_govee_cancel;
+    int cfg_loaded;
     char ctl_cmds[8]; // queued 'p', 'n', 'b' commands
     int ctl_n;
 } k15_web_act_t;
@@ -216,7 +213,7 @@ static const char k15_web_index_html[] =
 "<label class=sw><input type=checkbox id=c-gen onchange=\"setCfg({govee_enable:this.checked?1:0})\"><span></span></label></div></div>"
 "<div class=gv id=glist></div></div></div>"
 "<div class=msg id=msg></div></div><script>"
-"const $=id=>document.getElementById(id);let busy=false,lastGKey='',lastG=[],autoRef=false,curCfg=null;"
+"const $=id=>document.getElementById(id);let busy=false,lastGKey='',autoRef=false,curCfg=null;"
 "const H={'X-K15':'1','Content-Type':'application/x-www-form-urlencoded'};"
 "const PRE=[['FiiO Cyan','#008cff','#61cfcc'],['Warm Tube','#ff7a18','#ffb84d'],['Synthwave','#ff2e93','#00e5ff'],"
 "['Emerald','#00c864','#38f9d7'],['Royal Violet','#7c4dff','#ff6ec7'],['Crimson','#e53935','#ff9100'],['Pure White','#f0f4f8','#90caf9']];"
@@ -227,8 +224,8 @@ static const char k15_web_index_html[] =
 "async function setCfg(o){try{const d=await post('/api/config',o);render(d);note('Saved');}catch(e){note(e.message);poll();}}"
 "async function ctl(c){try{await post('/api/ctl',{cmd:c});setTimeout(poll,250);}catch(e){note(e.message);}}"
 "async function scan(m){try{$('b-scan').disabled=true;note(m==='scan'?'Scanning LAN...':'Refreshing status...');await post('/api/scan',{mode:m});setTimeout(poll,600);}catch(e){$('b-scan').disabled=false;note(e.message);}}"
-"async function gSave(idx,fields){const item=lastG[idx];if(!item)return;try{const d=await post('/api/govee',Object.assign({idx,id:item.id||''},fields));lastGKey='';render(d);note('Saved light');}catch(e){note(e.message);poll();}}"
-"function gDel(idx){const item=lastG[idx];if(!item)return;if(confirm('Forget '+(item.alias||item.sku)+'?'))gSave(idx,{action:'delete'});}"
+"async function gSave(item,fields){try{const d=await post('/api/govee',Object.assign({idx:item.idx,id:item.id||'',ip:item.ip},fields));lastGKey='';render(d);note('Saved light');}catch(e){note(e.message);poll();}}"
+"function gDel(item){if(confirm('Forget '+(item.alias||item.sku)+'?'))gSave(item,{action:'delete'});}"
 "function hexRgb(h){const n=parseInt(h.slice(1),16);return[(n>>16)&255,(n>>8)&255,n&255];}"
 "function mixHex(a,b,t){const A=hexRgb(a),B=hexRgb(b);return'#'+[0,1,2].map(i=>Math.round(A[i]+(B[i]-A[i])*t).toString(16).padStart(2,'0')).join('');}"
 "function drawKnobs(en,mode,c1,c2){for(let i=0;i<6;i++){const el=$('l'+i);if(!en){el.style.background='#2a2d33';el.style.boxShadow='none';continue;}"
@@ -265,7 +262,7 @@ static const char k15_web_index_html[] =
 "drawKnobs(c.knob_enable,c.knob_mode,c1,c2);}"
 "$('c-gui').checked=!!c.govee_ui;$('g-off').className=c.govee_ui?'hide':'';$('g-body').className=c.govee_ui?'':'hide';"
 "$('c-gen').checked=!!c.govee_enable;$('b-scan').disabled=!!d.scanning;$('b-scan').textContent=d.scanning?'Scanning...':'Scan LAN';"
-"if(c.govee_ui){const g=d.govee||[];lastG=g;const gk=JSON.stringify(g);"
+"if(c.govee_ui){const g=d.govee||[];const gk=JSON.stringify(g);"
 "if(!autoRef&&g.length&&!d.scanning&&g.every(x=>x.power_on===-1)){autoRef=true;scan('status');}"
 "const ae=document.activeElement;const editing=ae&&ae.dataset&&ae.dataset.gidx!==undefined;"
 "if(gk!==lastGKey&&!editing){lastGKey=gk;const el=$('glist');el.replaceChildren();"
@@ -273,13 +270,13 @@ static const char k15_web_index_html[] =
 "else{g.forEach(x=>{const it=mk('div','gitem'),top=mk('div','gtop'),meta=mk('div','gmeta');"
 "const dc=x.power_on===1?'on':(x.power_on===0?'off':'unk'),dl=x.power_on===1?'ON':(x.power_on===0?'OFF':'Unknown');"
 "meta.append(mk('span','dot '+dc),mk('strong','',x.alias||x.sku),mk('span','',x.sku+' · '+x.ip+' · '+dl));"
-"const sw=mk('label','sw'),cb=mk('input');cb.type='checkbox';cb.checked=!!x.enabled;cb.addEventListener('change',()=>gSave(x.idx,{enabled:cb.checked?1:0}));"
+"const sw=mk('label','sw'),cb=mk('input');cb.type='checkbox';cb.checked=!!x.enabled;cb.addEventListener('change',()=>gSave(x,{enabled:cb.checked?1:0}));"
 "sw.append(cb,mk('span'));top.append(meta,sw);"
 "const ct=mk('div','gctrls'),inp=mk('input');inp.type='text';inp.maxLength=23;inp.placeholder='Friendly alias';inp.value=x.alias||'';inp.dataset.gidx=String(x.idx);"
-"const rb=mk('button','sm','Rename');rb.addEventListener('click',()=>gSave(x.idx,{alias:inp.value}));"
+"const rb=mk('button','sm','Rename');rb.addEventListener('click',()=>gSave(x,{alias:inp.value}));"
 "const sel=mk('select');['Auto','Primary','Accent','Blend'].forEach((r,ri)=>{const op=mk('option','',r);op.value=String(ri);if(x.role===ri)op.selected=true;sel.append(op);});"
-"sel.addEventListener('change',()=>gSave(x.idx,{role:sel.value}));"
-"const db=mk('button','sm del','Forget');db.addEventListener('click',()=>gDel(x.idx));"
+"sel.addEventListener('change',()=>gSave(x,{role:sel.value}));"
+"const db=mk('button','sm del','Forget');db.addEventListener('click',()=>gDel(x));"
 "ct.append(inp,rb,sel,db);it.append(top,ct);el.append(it);});}}}"
 "if(d.scanning)setTimeout(poll,650);}"
 "async function poll(){if(busy||document.hidden)return;busy=true;"
@@ -407,6 +404,16 @@ static inline void k15_web_set_enabled(k15_web_srv_t *s, int enable) {
         k15_web_cancel_scan(s);
         s->last_web_req_ms = 0;
         s->last_stat_ms = 0;
+    }
+}
+
+static inline void k15_web_apply_cfg(k15_web_srv_t *s, const lights_cfg_t *cfg,
+                                      const lights_cfg_t *applied, lights_effects_t effects) {
+    if (effects.close_web || (!applied->web_enable && cfg->web_enable))
+        k15_web_set_enabled(s, cfg->web_enable);
+    if (!cfg->govee_ui) {
+        k15_web_cancel_scan(s);
+        s->govee_pwr_n = 0;
     }
 }
 
@@ -621,7 +628,6 @@ static inline void k15_web_send_err(k15_web_client_t *c, int code, const char *s
 typedef struct {
     const char *body;
     size_t body_len;
-    lights_cfg_t prev;
 } k15_web_cfg_mut_t;
 
 static inline int k15_web_parse_opt_int(const char *body, size_t len, const char *key,
@@ -637,7 +643,6 @@ static inline int k15_web_parse_opt_int(const char *body, size_t len, const char
 
 static inline int k15_web_cfg_mut(lights_cfg_t *fresh, void *ud) {
     k15_web_cfg_mut_t *m = (k15_web_cfg_mut_t *)ud;
-    m->prev = *fresh;
     int p = 0, iv = 0;
     char val[32];
     uint32_t hx = 0;
@@ -683,34 +688,35 @@ static inline int k15_web_cfg_mut(lights_cfg_t *fresh, void *ud) {
 typedef struct {
     const char *body;
     size_t body_len;
-    int deleted;
-    int sync_affected;
 } k15_web_govee_mut_t;
 
 static inline int k15_web_govee_mut(lights_cfg_t *fresh, void *ud) {
     k15_web_govee_mut_t *m = (k15_web_govee_mut_t *)ud;
-    m->deleted = 0;
-    m->sync_affected = 0;
     if (!fresh->govee_ui) return -409;
 
     char val[64], req_id[40];
     int idx = -1;
     int r_idx = k15_form_get_checked(m->body, m->body_len, "idx", val, sizeof(val));
-    if (r_idx != 1 || !k15_parse_int_range(val, 0, fresh->govee_count - 1, &idx))
+    if (r_idx != 1 || !k15_parse_int_range(val, 0, MAX_GOVEE_DEVS - 1, &idx))
         return -400;
+    if (idx >= fresh->govee_count) return -409;
 
     int r_id = k15_form_get_checked(m->body, m->body_len, "id", req_id, sizeof(req_id));
-    if (r_id < 0) return -400;
-    if (r_id == 1 && req_id[0] && fresh->govee[idx].id[0] &&
-        strcmp(req_id, fresh->govee[idx].id) != 0)
-        return -409;
+    if (r_id != 1) return -400;
+    const govee_dev_t *target = &fresh->govee[idx];
+    if (strcmp(req_id, target->id) != 0) return -409;
+    if (!req_id[0]) {
+        char ip[sizeof(target->ip)];
+        if (k15_form_get_checked(m->body, m->body_len, "ip", ip, sizeof(ip)) != 1)
+            return -400;
+        if (!govee_resolved(target) || strcmp(ip, target->ip)) return -409;
+    }
 
     int r_act = k15_form_get_checked(m->body, m->body_len, "action", val, sizeof(val));
     if (r_act < 0) return -400;
     if (r_act == 1) {
         if (strcmp(val, "delete") != 0) return -400;
         govee_remove_idx(fresh, idx);
-        m->deleted = 1;
         return 0;
     }
 
@@ -719,12 +725,10 @@ static inline int k15_web_govee_mut(lights_cfg_t *fresh, void *ud) {
     if (p && fresh->govee[idx].enabled != iv) {
         fresh->govee[idx].enabled = iv;
         if (iv && fresh->govee_ui) fresh->govee_enable = 1;
-        m->sync_affected = 1;
     }
     if (k15_web_parse_opt_int(m->body, m->body_len, "role", 0, 3, &p, &iv) < 0) return -400;
     if (p && fresh->govee[idx].role != iv) {
         fresh->govee[idx].role = iv;
-        m->sync_affected = 1;
     }
     int r_al = k15_form_get_checked(m->body, m->body_len, "alias", val, sizeof(val));
     if (r_al < 0) return -400;
@@ -754,30 +758,11 @@ static inline void k15_web_dispatch(k15_web_srv_t *s, k15_web_client_t *c,
         memset(&m, 0, sizeof(m));
         m.body = req->body;
         m.body_len = req->content_len;
-        int changed = 0;
-        int trc = lights_cfg_transact(cfg, k15_web_cfg_mut, &m, &changed);
+        int trc = lights_cfg_transact(cfg, k15_web_cfg_mut, &m, NULL);
         if (trc == -400) { k15_web_send_err(c, 400, "Bad Request"); return; }
         if (trc != 0)    { k15_web_send_err(c, 500, "Failed to Save Config"); return; }
 
-        if (!cfg->govee_ui) {
-            k15_web_cancel_scan(s);
-            s->govee_pwr_n = 0;
-        }
-        if (changed) {
-            act->cfg_changed = 1;
-            int color_changed = (cfg->color_mode != m.prev.color_mode ||
-                                 cfg->custom_c1 != m.prev.custom_c1 ||
-                                 cfg->custom_c2 != m.prev.custom_c2);
-            if (cfg->knob_enable != m.prev.knob_enable ||
-                cfg->knob_mode != m.prev.knob_mode || color_changed)
-                act->want_led_refresh = 1;
-            if (cfg->govee_ui != m.prev.govee_ui ||
-                cfg->govee_enable != m.prev.govee_enable ||
-                cfg->knob_mode != m.prev.knob_mode || color_changed) {
-                if (!cfg->govee_ui || !cfg->govee_enable) act->want_govee_cancel = 1;
-                else act->want_govee_refresh = 1;
-            }
-        }
+        act->cfg_loaded = 1;
         k15_web_ctx_t out_ctx = *ctx;
         if (cfg->color_mode) {
             out_ctx.c1[0] = (uint8_t)((cfg->custom_c1 >> 16) & 255u);
@@ -798,21 +783,12 @@ static inline void k15_web_dispatch(k15_web_srv_t *s, k15_web_client_t *c,
         memset(&m, 0, sizeof(m));
         m.body = req->body;
         m.body_len = req->content_len;
-        int changed = 0;
-        int trc = lights_cfg_transact(cfg, k15_web_govee_mut, &m, &changed);
+        int trc = lights_cfg_transact(cfg, k15_web_govee_mut, &m, NULL);
         if (trc == -400) { k15_web_send_err(c, 400, "Bad Request"); return; }
         if (trc == -409) { k15_web_send_err(c, 409, "Conflict"); return; }
         if (trc != 0)    { k15_web_send_err(c, 500, "Failed to Save Config"); return; }
 
-        if (changed) {
-            act->cfg_changed = 1;
-            if (m.deleted) {
-                act->want_govee_cancel = 1;
-            } else if (m.sync_affected) {
-                if (cfg->govee_ui && cfg->govee_enable) act->want_govee_refresh = 1;
-                else act->want_govee_cancel = 1;
-            }
-        }
+        act->cfg_loaded = 1;
         k15_web_send_status_json(c, s, cfg, ctx);
         return;
     }
@@ -920,7 +896,9 @@ static inline void k15_web_service(k15_web_srv_t *s, const struct pollfd *pfds,
     }
 
     if (scan_idx >= 0 && (pfds[scan_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-        if (k15_web_poll_scan(s, cfg)) act->cfg_changed = 1;
+        k15_web_poll_scan(s, cfg);
+        act->cfg_loaded = 1;
+        if (!cfg->web_enable) return;
     }
 
     if (srv_idx >= 0 && (pfds[srv_idx].revents & POLLIN)) {
@@ -978,6 +956,7 @@ static inline void k15_web_service(k15_web_srv_t *s, const struct pollfd *pfds,
                     int pr = k15_http_parse(c->rx, c->rx_len, &req);
                     if (pr == 1) {
                         k15_web_dispatch(s, c, &req, now, cfg, ctx, act);
+                        if (!cfg->web_enable) return;
                         k15_web_flush_tx(c);
                     } else if (pr < 0) {
                         const char *st_s = (pr == -403) ? "Forbidden"

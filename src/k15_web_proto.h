@@ -110,6 +110,8 @@ static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *ou
         const char *colon = (const char *)memchr(line, ':', (size_t)(next - line));
         if (!colon || colon == line) return -400;
         size_t klen = (size_t)(colon - line);
+        for (size_t i = 0; i < klen; ++i)
+            if ((unsigned char)line[i] <= ' ' || (unsigned char)line[i] >= 127) return -400;
         const char *val = colon + 1;
         while (val < next && (*val == ' ' || *val == '\t')) val++;
         const char *vend = next;
@@ -129,12 +131,14 @@ static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *ou
         } else if (klen == 17 && k15_ascii_casecmp_n(line, "Transfer-Encoding", 17) == 0) {
             return -400; // Reject chunked / ambiguous framing
         } else if (klen == 12 && k15_ascii_casecmp_n(line, "Content-Type", 12) == 0) {
+            if (seen_ct) return -400;
             seen_ct = 1;
-            if (vlen >= 33 &&
-                k15_ascii_casecmp_n(val, "application/x-www-form-urlencoded", 33) == 0 &&
-                (vlen == 33 || val[33] == ';' || val[33] == ' ')) {
-                form_ct_ok = 1;
-            }
+            const char *end = memchr(val, ';', vlen);
+            if (!end) end = vend;
+            while (end > val && (end[-1] == ' ' || end[-1] == '\t')) --end;
+            static const char form[] = "application/x-www-form-urlencoded";
+            form_ct_ok = (size_t)(end - val) == sizeof(form) - 1 &&
+                         !k15_ascii_casecmp_n(val, form, sizeof(form) - 1);
         } else if (klen == 5 && k15_ascii_casecmp_n(line, "X-K15", 5) == 0) {
             if (vlen == 1 && val[0] == '1') out->has_csrf_hdr = 1;
         }
@@ -142,7 +146,7 @@ static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *ou
     }
 
     if (out->is_post && !out->has_csrf_hdr) return -403;
-    if (out->is_post && out->content_len > 0 && seen_ct && !form_ct_ok) return -415;
+    if (out->is_post && out->content_len > 0 && !form_ct_ok) return -415;
     if (!out->is_post && out->content_len > 0) return -400;
     if (len < hdr_end + out->content_len) return 0;
 
@@ -158,7 +162,7 @@ static inline int k15_hex_val(char c) {
 }
 
 // Extract and strictly URL-decode a single key from application/x-www-form-urlencoded body.
-// Returns: 1 = found and valid, 0 = not present, -1 = malformed percent-encoding or NUL byte.
+// Returns: 1 = found and valid, 0 = not present, -1 = invalid encoding, embedded NUL or oversized field.
 static inline int k15_form_get_checked(const char *body, size_t body_len,
                                        const char *key, char *out, size_t out_sz) {
     if (!body || !key || !out || out_sz == 0) return 0;
@@ -189,7 +193,8 @@ static inline int k15_form_get_checked(const char *body, size_t body_len,
                     if (c == 0) return -1;
                     decoded = (unsigned char)c;
                 }
-                if (o + 1 < out_sz) out[o++] = (char)decoded;
+                if (o + 1 >= out_sz) { out[0] = '\0'; return -1; }
+                out[o++] = (char)decoded;
             }
             out[o] = '\0';
             return 1;
