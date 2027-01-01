@@ -121,6 +121,81 @@ static void test_real_seqlock_fft(void) {
     CHECK(k15_fft_read_snapshot(&shm, &snap) == 0);
 }
 
+static int mut_set_simple(lights_cfg_t *f, void *ud) {
+    (void)ud;
+    f->simple_default = 1;
+    return 0;
+}
+
+static int mut_set_knob_split(lights_cfg_t *f, void *ud) {
+    (void)ud;
+    f->knob_mode = KNOB_MODE_SPLIT;
+    return 0;
+}
+
+static int mut_disable_govee_ui(lights_cfg_t *f, void *ud) {
+    (void)ud;
+    f->govee_ui = 0;
+    f->govee_enable = 0;
+    return 0;
+}
+
+static void test_lights_cfg_transact(void) {
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/k15-test-cfg-%ld.conf", (long)getpid());
+    unlink(path);
+
+    lights_cfg_t a, b;
+    lights_cfg_defaults(&a);
+    a.govee_ui = 1;
+    a.govee_enable = 1;
+    a.govee_count = 1;
+    strcpy(a.govee[0].id, "DEV-1");
+    strcpy(a.govee[0].ip, "10.0.0.10");
+    strcpy(a.govee[0].sku, "H6000");
+    a.govee[0].enabled = 1;
+    CHECK(lights_save_cfg_path_unlocked(&a, path) == 0);
+    b = a; // stale snapshot held by a second writer
+
+    // Writer A enables simple_default; Writer B (with stale copy!) changes knob_mode -> BOTH survive!
+    int ch = 0;
+    CHECK(lights_cfg_transact_path(&a, path, mut_set_simple, NULL, &ch) == 0 && ch == 1);
+    CHECK(lights_cfg_transact_path(&b, path, mut_set_knob_split, NULL, &ch) == 0 && ch == 1);
+    CHECK(b.simple_default == 1 && b.knob_mode == KNOB_MODE_SPLIT);
+
+    // No-op transaction reports changed == 0
+    CHECK(lights_cfg_transact_path(&b, path, mut_set_knob_split, NULL, &ch) == 0 && ch == 0);
+
+    // Raw scan message must NOT resurrect a deleted device, and must discard if govee_ui == 0
+    k15_govee_scan_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.full_scan = 1;
+    msg.seen_count = 1;
+    strcpy(msg.seen[0].id, "DEV-2");
+    strcpy(msg.seen[0].ip, "10.0.0.20");
+    strcpy(msg.seen[0].sku, "H6001");
+    govee_remove_idx(&b, 0);
+    CHECK(lights_save_cfg_path_unlocked(&b, path) == 0);
+    CHECK(lights_cfg_transact_path(&b, path, govee_apply_scan_mut, &msg, &ch) == 0 && ch == 1);
+    CHECK(b.govee_count == 1 && strcmp(b.govee[0].id, "DEV-2") == 0); // DEV-1 stayed deleted!
+
+    // Disabling govee_ui clears govee_enable and makes subsequent scan reconciliation a no-op
+    CHECK(lights_cfg_transact_path(&b, path, mut_disable_govee_ui, NULL, &ch) == 0 && ch == 1);
+    CHECK(b.govee_ui == 0 && b.govee_enable == 0);
+    strcpy(msg.seen[0].id, "DEV-3");
+    strcpy(msg.seen[0].ip, "10.0.0.30");
+    CHECK(lights_cfg_transact_path(&b, path, govee_apply_scan_mut, &msg, &ch) == 0 && ch == 0);
+    CHECK(b.govee_count == 1 && strcmp(b.govee[0].id, "DEV-2") == 0);
+
+    // Failed write to non-existent directory preserves caller's in-memory cfg untouched
+    lights_cfg_t before_fail = b;
+    CHECK(lights_cfg_transact_path(&b, "/nonexistent-k15-dir/lights.conf",
+                                   mut_set_simple, NULL, &ch) < 0);
+    CHECK(memcmp(&before_fail, &b, sizeof(b)) == 0);
+
+    unlink(path);
+}
+
 #endif
 
 static void test_real_govee_id_matching(void) {
@@ -164,8 +239,25 @@ static void test_lamp_policy(void) {
     cfg.govee[0].enabled = 0;
     CHECK(!govee_send_allowed(&cfg, &q));
     cfg.govee[0].enabled = 1;
+    cfg.govee_ui = 0;
+    CHECK(!govee_send_allowed(&cfg, &q));
+    cfg.govee_ui = 1;
     strcpy(cfg.govee[1].ip, q.ip);
     CHECK(!govee_send_allowed(&cfg, &q));
+
+    // Full-capacity (8 devices) DHCP collision: unknown 9th device claiming dev[0]'s IP
+    // must invalidate dev[0]'s stale address instead of leaving an ambiguous collision
+    lights_cfg_defaults(&cfg);
+    cfg.govee_count = MAX_GOVEE_DEVS;
+    for (int i = 0; i < MAX_GOVEE_DEVS; i++) {
+        snprintf(cfg.govee[i].id, sizeof(cfg.govee[i].id), "ID-%d", i);
+        snprintf(cfg.govee[i].ip, sizeof(cfg.govee[i].ip), "10.0.0.%d", 10 + i);
+        cfg.govee[i].enabled = 1;
+    }
+    govee_dev_t intruder = { .id = "ID-NEW", .ip = "10.0.0.10", .sku = "H6000" };
+    CHECK(govee_reconcile(&cfg, &intruder, 1));
+    CHECK(!govee_resolved(&cfg.govee[0]));
+    CHECK(cfg.govee_count == MAX_GOVEE_DEVS);
 }
 
 static void test_usb_policy(void) {
@@ -320,10 +412,40 @@ static void test_web_proto(void) {
     k15_json_escape(jbuf, sizeof(jbuf), "A\"B\\C\nD");
     CHECK(strcmp(jbuf, "A\\\"B\\\\C\\nD") == 0);
 
-    // Lyrics signed offset
+    // Strict HTTP version, framing, and Content-Type enforcement (RFC 9112 / A10)
+    const char *http10 = "GET /api/status HTTP/1.0\r\n\r\n";
+    CHECK(k15_http_parse(http10, strlen(http10), &req) == 1);
+    const char *http20 = "GET /api/status HTTP/2.0\r\n\r\n";
+    CHECK(k15_http_parse(http20, strlen(http20), &req) == -400);
+    const char *dup_cl =
+        "POST /api/config HTTP/1.1\r\nX-K15: 1\r\nContent-Length: 10\r\nContent-Length: 10\r\n\r\nauto_usb=1";
+    CHECK(k15_http_parse(dup_cl, strlen(dup_cl), &req) == -400);
+    const char *te_req =
+        "POST /api/config HTTP/1.1\r\nX-K15: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    CHECK(k15_http_parse(te_req, strlen(te_req), &req) == -400);
+    const char *bad_ct =
+        "POST /api/config HTTP/1.1\r\nX-K15: 1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    CHECK(k15_http_parse(bad_ct, strlen(bad_ct), &req) == -415);
+    const char *good_ct =
+        "POST /api/config HTTP/1.1\r\nX-K15: 1\r\n"
+        "Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\nContent-Length: 10\r\n\r\nauto_usb=1";
+    CHECK(k15_http_parse(good_ct, strlen(good_ct), &req) == 1);
+
+    // Strict percent-decoding rejects truncated escape, bad hex, and NUL byte
+    CHECK(k15_form_get_checked("alias=Bad%2", 11, "alias", val, sizeof(val)) == -1);
+    CHECK(k15_form_get_checked("alias=Bad%ZZ", 12, "alias", val, sizeof(val)) == -1);
+    CHECK(k15_form_get_checked("alias=Bad%00x", 13, "alias", val, sizeof(val)) == -1);
+    CHECK(k15_form_get_checked("alias=Good%21", 13, "alias", val, sizeof(val)) == 1 &&
+          strcmp(val, "Good!") == 0);
+
+    // Lyrics signed offset including underflow & UINT32_MAX overflow boundaries
     k15_lrc_line_t lrc[2] = { { 10000u, "A" }, { 15000u, "B" } };
     CHECK(k15_lrc_find_idx_offset(lrc, 2, 10000u, -500) == -1);
     CHECK(k15_lrc_find_idx_offset(lrc, 2, 9400u, 500) == 0);
+    CHECK(k15_lrc_find_idx_offset(lrc, 2, 0u, -500) == -1);
+    CHECK(k15_lrc_find_idx_offset(lrc, 2, 200u, -2000) == -1);
+    CHECK(k15_lrc_find_idx_offset(lrc, 2, UINT32_MAX, 500) == 1);
+    CHECK(k15_lrc_find_idx_offset(lrc, 2, UINT32_MAX, 2000) == 1);
 
     // Govee removal shifts cleanly
     lights_cfg_t cfg;
@@ -344,6 +466,7 @@ int main(void) {
     test_govee_json();
 #ifndef _WIN32
     test_real_seqlock_fft();
+    test_lights_cfg_transact();
 #endif
     test_real_govee_id_matching();
     test_lamp_policy();

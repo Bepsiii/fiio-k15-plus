@@ -23,6 +23,7 @@
 
 #define LIGHTS_CFG_PATH   "/usr/data/spotify/lights.conf"
 #define LIGHTS_CFG_TMP    "/usr/data/spotify/lights.conf.tmp"
+#define LIGHTS_CFG_LOCK   "/tmp/k15-cfg.lock"
 #define LIGHTS_STATE_PATH "/tmp/k15-lights.state"
 #define LIGHTS_STATE_TMP  "/tmp/k15-lights.state.tmp"
 #define GOVEE_LOCK_PATH   "/tmp/k15-govee.lock"
@@ -34,9 +35,27 @@
 
 #include "k15_govee.h"
 
-static inline int lights_load_cfg(lights_cfg_t *cfg) {
+static inline int lights_cfg_lock_acquire(void) {
+    int fd = open(LIGHTS_CFG_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    while (flock(fd, LOCK_EX) < 0) {
+        if (errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static inline void lights_cfg_lock_release(int fd) {
+    if (fd >= 0) {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+
+static inline int lights_load_cfg_path(lights_cfg_t *cfg, const char *path) {
     lights_cfg_defaults(cfg);
-    FILE *f = fopen(LIGHTS_CFG_PATH, "r");
+    FILE *f = fopen(path, "r");
     if (!f) return -1;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
@@ -113,11 +132,20 @@ static inline int lights_load_cfg(lights_cfg_t *cfg) {
         }
     }
     fclose(f);
+    if (!cfg->govee_ui) cfg->govee_enable = 0;
     return 0;
 }
 
-static inline int lights_save_cfg(const lights_cfg_t *cfg) {
-    FILE *f = fopen(LIGHTS_CFG_TMP, "w");
+static inline int lights_load_cfg(lights_cfg_t *cfg) {
+    return lights_load_cfg_path(cfg, LIGHTS_CFG_PATH);
+}
+
+// Atomic save using a PID-unique temporary file (caller holds LIGHTS_CFG_LOCK when needed).
+static inline int lights_save_cfg_path_unlocked(const lights_cfg_t *cfg, const char *path) {
+    char tmp[320];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return -1;
+    FILE *f = fopen(tmp, "w");
     if (!f) return -1;
     fprintf(f, "knob_enable=%d\n", cfg->knob_enable ? 1 : 0);
     fprintf(f, "knob_mode=%d\n", cfg->knob_mode);
@@ -146,11 +174,69 @@ static inline int lights_save_cfg(const lights_cfg_t *cfg) {
                     g->ip, g->sku, g->enabled ? 1 : 0);
         }
     }
-    if (fclose(f) != 0) {
-        unlink(LIGHTS_CFG_TMP);
+    int err = ferror(f);
+    if (fclose(f) != 0 || err) {
+        unlink(tmp);
         return -1;
     }
-    return rename(LIGHTS_CFG_TMP, LIGHTS_CFG_PATH);
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static inline int lights_save_cfg_unlocked(const lights_cfg_t *cfg) {
+    return lights_save_cfg_path_unlocked(cfg, LIGHTS_CFG_PATH);
+}
+
+static inline int lights_save_cfg(const lights_cfg_t *cfg) {
+    int lfd = lights_cfg_lock_acquire();
+    if (lfd < 0) return -1;
+    int rc = lights_save_cfg_unlocked(cfg);
+    lights_cfg_lock_release(lfd);
+    return rc;
+}
+
+// Locked read-modify-write transaction so concurrent writers (K15 touchscreen + Web UI)
+// never overwrite unrelated fields. Only writes disk when state actually changes.
+static inline int lights_cfg_transact_path(lights_cfg_t *cfg, const char *path,
+                                           int (*mut_fn)(lights_cfg_t *fresh, void *ud),
+                                           void *ud, int *changed_out) {
+    if (changed_out) *changed_out = 0;
+    int lfd = lights_cfg_lock_acquire();
+    if (lfd < 0) return -1;
+    lights_cfg_t fresh;
+    if (lights_load_cfg_path(&fresh, path) != 0) fresh = *cfg;
+    // Preserve caller's runtime power_on readings across reload
+    for (int i = 0; i < fresh.govee_count; i++) {
+        int oi = govee_find_match_idx(cfg, fresh.govee[i].id, fresh.govee[i].ip);
+        if (oi >= 0 && strcmp(cfg->govee[oi].ip, fresh.govee[i].ip) == 0)
+            fresh.govee[i].power_on = cfg->govee[oi].power_on;
+    }
+    lights_cfg_t before = fresh;
+    int mrc = mut_fn(&fresh, ud);
+    if (mrc < 0) {
+        lights_cfg_lock_release(lfd);
+        return mrc;
+    }
+    int changed = (memcmp(&before, &fresh, sizeof(fresh)) != 0);
+    if (changed) {
+        if (lights_save_cfg_path_unlocked(&fresh, path) != 0) {
+            lights_cfg_lock_release(lfd);
+            return -1;
+        }
+    }
+    *cfg = fresh;
+    if (changed_out) *changed_out = changed;
+    lights_cfg_lock_release(lfd);
+    return 0;
+}
+
+static inline int lights_cfg_transact(lights_cfg_t *cfg,
+                                      int (*mut_fn)(lights_cfg_t *fresh, void *ud),
+                                      void *ud, int *changed_out) {
+    return lights_cfg_transact_path(cfg, LIGHTS_CFG_PATH, mut_fn, ud, changed_out);
 }
 
 static inline void lights_write_colors(const uint8_t c1[3], const uint8_t c2[3]) {
@@ -367,14 +453,23 @@ static inline void govee_query_status(lights_cfg_t *cfg, int wait_ms) {
     govee_lock_release(lfd);
 }
 
-// Returns >0 if any device was added or its IP/SKU/ID changed, 0 if unchanged, <0 on error
-static inline int govee_scan_and_merge(lights_cfg_t *cfg, int wait_ms) {
-    int lfd = govee_lock_acquire();
-    if (lfd < 0) return -1;
+// Raw background discovery payload shared by both k15-spec and k15-spotbridge web worker.
+// Keeps freshly discovered LAN devices separate from starting config so forgetting a lamp
+// mid-scan can never resurrect it when reconciling in the parent under LIGHTS_CFG_LOCK.
+typedef struct {
+    int full_scan;
+    int seen_count;
+    govee_dev_t seen[MAX_GOVEE_DEVS];
+    int pwr_count;
+    govee_dev_t pwr[MAX_GOVEE_DEVS];
+} k15_govee_scan_msg_t;
+
+// Raw multicast scan returning ONLY freshly observed Govee devices (caller holds govee lock).
+static inline int govee_scan_raw_unlocked(govee_dev_t *seen, int max_seen, int wait_ms) {
     int rx = govee_open_rx4002();
-    if (rx < 0) { govee_lock_release(lfd); return -1; }
+    if (rx < 0) return -1;
     int tx = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (tx < 0) { close(rx); govee_lock_release(lfd); return -1; }
+    if (tx < 0) { close(rx); return -1; }
 
     unsigned char ttl = 2;
     setsockopt(tx, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
@@ -390,10 +485,7 @@ static inline int govee_scan_and_merge(lights_cfg_t *cfg, int wait_ms) {
     sendto(tx, scan, strlen(scan), 0, (struct sockaddr *)&maddr, sizeof(maddr));
     close(tx);
 
-    // Stage discovered responses first so two devices swapping DHCP IPs reconcile cleanly
-    govee_dev_t seen[MAX_GOVEE_DEVS];
     int seen_count = 0;
-
     int slices = wait_ms / 50;
     if (slices < 4) slices = 4;
     for (int s = 0; s < slices; s++) {
@@ -426,7 +518,7 @@ static inline int govee_scan_and_merge(lights_cfg_t *cfg, int wait_ms) {
                     break;
                 }
             }
-            if (dup < 0 && seen_count < MAX_GOVEE_DEVS) {
+            if (dup < 0 && seen_count < max_seen) {
                 govee_dev_t *g = &seen[seen_count++];
                 memset(g, 0, sizeof(*g));
                 strncpy(g->ip, ip, sizeof(g->ip) - 1);
@@ -437,11 +529,60 @@ static inline int govee_scan_and_merge(lights_cfg_t *cfg, int wait_ms) {
         }
     }
     close(rx);
+    return seen_count;
+}
 
-    int changed = govee_reconcile(cfg, seen, seen_count);
-    govee_query_status_unlocked(cfg, 400);
+static inline void govee_run_scan_msg(const lights_cfg_t *known, int full_scan,
+                                      int wait_ms, k15_govee_scan_msg_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->full_scan = full_scan ? 1 : 0;
+    int lfd = govee_lock_acquire();
+    if (lfd < 0) return;
+
+    lights_cfg_t probe = *known;
+    if (full_scan) {
+        int sc = govee_scan_raw_unlocked(out->seen, MAX_GOVEE_DEVS, wait_ms);
+        if (sc > 0) {
+            out->seen_count = sc;
+            govee_reconcile(&probe, out->seen, out->seen_count);
+        }
+        govee_query_status_unlocked(&probe, 400);
+    } else {
+        govee_query_status_unlocked(&probe, wait_ms);
+    }
+    out->pwr_count = probe.govee_count;
+    for (int i = 0; i < probe.govee_count && i < MAX_GOVEE_DEVS; i++) {
+        out->pwr[i] = probe.govee[i];
+    }
     govee_lock_release(lfd);
-    return changed;
+}
+
+static inline int govee_apply_scan_mut(lights_cfg_t *fresh, void *ud) {
+    const k15_govee_scan_msg_t *msg = (const k15_govee_scan_msg_t *)ud;
+    if (!fresh->govee_ui) return 0; // Discard stale results if Govee was disabled mid-scan
+    if (msg->full_scan && msg->seen_count > 0) {
+        govee_reconcile(fresh, msg->seen, msg->seen_count);
+    }
+    return 0;
+}
+
+// Reconcile raw scan observations once under LIGHTS_CFG_LOCK and apply fresh power_on status.
+static inline int govee_apply_scan_msg(lights_cfg_t *cfg, const k15_govee_scan_msg_t *msg,
+                                       int *saved_out) {
+    if (saved_out) *saved_out = 0;
+    if (!cfg->govee_ui) return 0;
+    if (msg->full_scan && msg->seen_count > 0) {
+        if (lights_cfg_transact(cfg, govee_apply_scan_mut, (void *)msg, saved_out) != 0)
+            return -1;
+    }
+    if (!cfg->govee_ui) return 0;
+    for (int i = 0; i < msg->pwr_count && i < MAX_GOVEE_DEVS; i++) {
+        int idx = govee_find_match_idx(cfg, msg->pwr[i].id, msg->pwr[i].ip);
+        if (idx >= 0 && strcmp(cfg->govee[idx].ip, msg->pwr[i].ip) == 0) {
+            cfg->govee[idx].power_on = msg->pwr[i].power_on;
+        }
+    }
+    return 0;
 }
 
 // Only sends colorwc to enabled Govee lights whose live devStatus reports onOff == 1,
@@ -449,7 +590,7 @@ static inline int govee_scan_and_merge(lights_cfg_t *cfg, int wait_ms) {
 static inline void govee_sync_if_on_gen(const lights_cfg_t *cfg_in,
                                         const uint8_t c1[3], const uint8_t c2[3],
                                         uint32_t expected_gen) {
-    if (!cfg_in->govee_enable || cfg_in->govee_count <= 0) return;
+    if (!cfg_in->govee_ui || !cfg_in->govee_enable || cfg_in->govee_count <= 0) return;
 
     int lfd = govee_lock_acquire();
     if (lfd < 0) return;
@@ -461,7 +602,7 @@ static inline void govee_sync_if_on_gen(const lights_cfg_t *cfg_in,
 
     // Re-read live config under lock so disabling Govee / deselecting a light takes effect immediately
     lights_cfg_t latest;
-    if (lights_load_cfg(&latest) != 0 || !latest.govee_enable || latest.govee_count <= 0) {
+    if (lights_load_cfg(&latest) != 0 || !latest.govee_ui || !latest.govee_enable || latest.govee_count <= 0) {
         govee_lock_release(lfd);
         return;
     }
@@ -487,7 +628,8 @@ static inline void govee_sync_if_on_gen(const lights_cfg_t *cfg_in,
 
     // Confirm config wasn't disabled while devStatus was in flight
     lights_cfg_t after;
-    if (lights_load_cfg(&after) != 0 || !after.govee_enable || after.knob_mode != latest.knob_mode) {
+    if (lights_load_cfg(&after) != 0 || !after.govee_ui || !after.govee_enable ||
+        after.knob_mode != latest.knob_mode) {
         govee_lock_release(lfd);
         return;
     }

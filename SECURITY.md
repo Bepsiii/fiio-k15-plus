@@ -8,7 +8,7 @@ K15+ is meant for a **trusted home network**. Start with your physical volume lo
 
 As documented in [aundhe1m's K15 notes](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/development.md), stock K15 firmware v159 already exposes unauthenticated root ADB on TCP `5555`. K15+ uses that existing service to deploy and leaves it untouched when stopped.
 
-Don't expose your K15 to untrusted networks or forward any of these ports to the internet. K15+'s companion protocol has no login or encryption, so anyone on the same LAN could send display metadata or take over the active companion slot. Only run one PC companion at a time.
+Don't expose your K15 to untrusted networks or forward any of these ports to the internet. K15+'s companion and web protocols have no login or encryption — anyone on the same LAN can view live status (Now Playing, K15 CPU/RAM, and configured Govee lights while Govee is enabled), change `lights.conf` settings, scan/rename/forget Govee devices, send playback commands, or take over the active companion slot. Only run one PC companion at a time. To turn off the web server completely, set `web_enable=0` in `/usr/data/spotify/lights.conf` (closes TCP `15444` immediately).
 
 | Port / Socket | Used for |
 |---|---|
@@ -25,7 +25,7 @@ WASAPI loopback only runs while the FFT screen is open and sends frequency band 
 
 By default, the native Windows companion queries **[LRCLIB](https://lrclib.net/)** over HTTPS whenever the active track changes (even if Simple mode isn't open), sending the track title and artist (plus album and duration for exact matches). Results are cached in RAM on your PC and sent over LAN to `/tmp/k15-pc.lrc`.
 
-To turn this off completely, pass `--no-lyrics` to `k15-pc-sync.exe`. Note that `pc\install-autostart.ps1` starts the default configuration immediately, so if you want zero lookups from the very first run, launch it manually with `--no-lyrics` (see the [user guide](docs/GUIDE.md#launching-manually-without-lyrics)) or edit the Scheduled Task arguments.
+To turn this off completely, pass `-NoLyrics` to `pc\install-autostart.ps1` (or `--no-lyrics` when running `k15-pc-sync.exe` directly — see the [user guide](docs/GUIDE.md#launching-without-lyrics)).
 
 ## What touches storage & how to clean up
 
@@ -36,7 +36,7 @@ To turn this off completely, pass `--no-lyrics` to `k15-pc-sync.exe`. Note that 
 | `/usr/data/spotify/` | K15+ binaries, scripts, `lights.conf`, and `cache/`. Deleted completely by `deploy.ps1 uninstall` / `deploy.sh uninstall`. |
 | `/usr/data/spotify/cache/` | Spotify `credentials.json` and saved volume (survives reboots). `cache/offline` is symlinked into RAM (`/tmp`). |
 | `/usr/data/fiio/cover.jpg` | Stock FiiO Streaming artwork file, updated on Spotify track changes (left as-is on uninstall, overwritten next time stock Streaming plays). |
-| `/tmp` and `/dev/shm` | Ephemeral state, PC cover/lyrics, logs, sockets, and FFT buffers (wiped automatically on reboot). |
+| `/tmp` and `/dev/shm` | Ephemeral state, PC cover/lyrics, logs, sockets, lockfiles (`/tmp/k15-cfg.lock`, `/tmp/k15-govee.lock`), and FFT buffers (wiped automatically on reboot). |
 | **Windows PC** | Login task `FiiO-K15-PC-Sync` and `%LOCALAPPDATA%\FiiO-K15-Sync` — removed by [`pc/uninstall-autostart.ps1`](pc/uninstall-autostart.ps1). |
 
 Rebooting the K15 stops K15+ right away while keeping your install and Spotify login ready for next time you run `start`. To sign out of Spotify without uninstalling, stop K15+, delete `/usr/data/spotify/cache/credentials.json`, and start again.

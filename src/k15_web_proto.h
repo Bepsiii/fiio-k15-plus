@@ -35,10 +35,11 @@ static inline int k15_ascii_casecmp_n(const char *a, const char *b, size_t n) {
 // Returns:
 //   1    : complete valid request parsed into *out
 //   0    : incomplete (wait for more bytes)
-//  -400  : malformed request
+//  -400  : malformed or ambiguous request framing
 //  -403  : POST missing X-K15: 1 header (CSRF guard)
 //  -405  : unsupported HTTP method
 //  -413  : header or body exceeds strict bounds
+//  -415  : POST with non-form Content-Type
 static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *out) {
     if (!buf || !out) return -400;
     memset(out, 0, sizeof(*out));
@@ -58,7 +59,7 @@ static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *ou
     }
     if (hdr_end > K15_WEB_MAX_HDR) return -413;
 
-    // Parse request line: METHOD SP PATH SP HTTP/1.x CRLF
+    // Parse request line: METHOD SP PATH SP HTTP/1.[0|1] CRLF
     const char *eol = NULL;
     for (size_t i = 0; i + 1 < hdr_end; i++) {
         if (buf[i] == '\r' && buf[i + 1] == '\n') { eol = buf + i; break; }
@@ -75,7 +76,10 @@ static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *ou
     const char *pstart = sp1 + 1;
     const char *sp2 = (const char *)memchr(pstart, ' ', (size_t)(eol - pstart));
     if (!sp2 || sp2 == pstart) return -400;
-    if ((size_t)(eol - (sp2 + 1)) < 7 || memcmp(sp2 + 1, "HTTP/1.", 7) != 0) return -400;
+    size_t vlen_http = (size_t)(eol - (sp2 + 1));
+    if (vlen_http != 8 ||
+        (memcmp(sp2 + 1, "HTTP/1.1", 8) != 0 && memcmp(sp2 + 1, "HTTP/1.0", 8) != 0))
+        return -400;
 
     // Extract clean path (drop optional ?query), reject traversal/control bytes
     const char *pend = sp2;
@@ -91,7 +95,10 @@ static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *ou
     memcpy(out->path, pstart, plen);
     out->path[plen] = '\0';
 
-    // Walk headers
+    // Walk headers (reject duplicate Content-Length and any Transfer-Encoding per RFC 9112)
+    int seen_cl = 0;
+    int seen_ct = 0;
+    int form_ct_ok = 0;
     const char *line = eol + 2;
     const char *hdr_stop = buf + hdr_end - 2; // points at final "\r\n"
     while (line < hdr_stop) {
@@ -101,7 +108,7 @@ static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *ou
         }
         if (!next) return -400;
         const char *colon = (const char *)memchr(line, ':', (size_t)(next - line));
-        if (!colon) return -400;
+        if (!colon || colon == line) return -400;
         size_t klen = (size_t)(colon - line);
         const char *val = colon + 1;
         while (val < next && (*val == ' ' || *val == '\t')) val++;
@@ -110,7 +117,8 @@ static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *ou
         size_t vlen = (size_t)(vend - val);
 
         if (klen == 14 && k15_ascii_casecmp_n(line, "Content-Length", 14) == 0) {
-            if (vlen == 0 || vlen > 6) return -400;
+            if (seen_cl || vlen == 0 || vlen > 6) return -400;
+            seen_cl = 1;
             size_t cl = 0;
             for (size_t i = 0; i < vlen; i++) {
                 if (!isdigit((unsigned char)val[i])) return -400;
@@ -118,6 +126,15 @@ static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *ou
             }
             if (cl > K15_WEB_MAX_BODY) return -413;
             out->content_len = cl;
+        } else if (klen == 17 && k15_ascii_casecmp_n(line, "Transfer-Encoding", 17) == 0) {
+            return -400; // Reject chunked / ambiguous framing
+        } else if (klen == 12 && k15_ascii_casecmp_n(line, "Content-Type", 12) == 0) {
+            seen_ct = 1;
+            if (vlen >= 33 &&
+                k15_ascii_casecmp_n(val, "application/x-www-form-urlencoded", 33) == 0 &&
+                (vlen == 33 || val[33] == ';' || val[33] == ' ')) {
+                form_ct_ok = 1;
+            }
         } else if (klen == 5 && k15_ascii_casecmp_n(line, "X-K15", 5) == 0) {
             if (vlen == 1 && val[0] == '1') out->has_csrf_hdr = 1;
         }
@@ -125,6 +142,7 @@ static inline int k15_http_parse(const char *buf, size_t len, k15_http_req_t *ou
     }
 
     if (out->is_post && !out->has_csrf_hdr) return -403;
+    if (out->is_post && out->content_len > 0 && seen_ct && !form_ct_ok) return -415;
     if (!out->is_post && out->content_len > 0) return -400;
     if (len < hdr_end + out->content_len) return 0;
 
@@ -139,10 +157,10 @@ static inline int k15_hex_val(char c) {
     return -1;
 }
 
-// Extract and URL-decode a single key from application/x-www-form-urlencoded body.
-// Returns 1 if key was found, 0 otherwise.
-static inline int k15_form_get(const char *body, size_t body_len,
-                               const char *key, char *out, size_t out_sz) {
+// Extract and strictly URL-decode a single key from application/x-www-form-urlencoded body.
+// Returns: 1 = found and valid, 0 = not present, -1 = malformed percent-encoding or NUL byte.
+static inline int k15_form_get_checked(const char *body, size_t body_len,
+                                       const char *key, char *out, size_t out_sz) {
     if (!body || !key || !out || out_sz == 0) return 0;
     out[0] = '\0';
     size_t klen = strlen(key);
@@ -154,20 +172,24 @@ static inline int k15_form_get(const char *body, size_t body_len,
         while (eq < amp && body[eq] != '=') eq++;
         if (eq < amp && (eq - pos) == klen && memcmp(body + pos, key, klen) == 0) {
             size_t o = 0;
-            for (size_t i = eq + 1; i < amp && o + 1 < out_sz; i++) {
+            for (size_t i = eq + 1; i < amp; i++) {
                 char c = body[i];
+                unsigned char decoded;
                 if (c == '+') {
-                    out[o++] = ' ';
-                } else if (c == '%' && i + 2 < amp) {
+                    decoded = ' ';
+                } else if (c == '%') {
+                    if (i + 2 >= amp) return -1;
                     int hi = k15_hex_val(body[i + 1]);
                     int lo = k15_hex_val(body[i + 2]);
-                    if (hi >= 0 && lo >= 0) {
-                        out[o++] = (char)((hi << 4) | lo);
-                        i += 2;
-                    }
+                    if (hi < 0 || lo < 0) return -1;
+                    decoded = (unsigned char)((hi << 4) | lo);
+                    if (decoded == 0) return -1;
+                    i += 2;
                 } else {
-                    out[o++] = c;
+                    if (c == 0) return -1;
+                    decoded = (unsigned char)c;
                 }
+                if (o + 1 < out_sz) out[o++] = (char)decoded;
             }
             out[o] = '\0';
             return 1;
@@ -175,6 +197,11 @@ static inline int k15_form_get(const char *body, size_t body_len,
         pos = (amp < body_len) ? (amp + 1) : body_len;
     }
     return 0;
+}
+
+static inline int k15_form_get(const char *body, size_t body_len,
+                               const char *key, char *out, size_t out_sz) {
+    return k15_form_get_checked(body, body_len, key, out, out_sz) == 1;
 }
 
 // Strict signed decimal integer parser within [min_v, max_v] (rejects trailing junk).

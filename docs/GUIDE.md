@@ -50,7 +50,7 @@ Seeking is locked to the track you started dragging on — if the song changes m
 
 ## Windows companion
 
-Running [`pc/install-autostart.ps1`](../pc/install-autostart.ps1) compiles the native Rust binary (`cargo build --release --locked`), copies it to `%LOCALAPPDATA%\FiiO-K15-Sync`, and creates a silent login Scheduled Task (`FiiO-K15-PC-Sync`, configured to retry up to 3 times if it crashes). If Cargo isn't installed, it will reuse an existing release binary or fall back to [`pc/k15-pc-sync.ps1`](../pc/k15-pc-sync.ps1) (keep the repo folder in place if you use the PowerShell fallback).
+Running [`pc/install-autostart.ps1`](../pc/install-autostart.ps1) compiles the native Rust binary (`cargo build --release --locked`), copies it to `%LOCALAPPDATA%\FiiO-K15-Sync`, and creates a silent login Scheduled Task (`FiiO-K15-PC-Sync`, configured to retry up to 3 times if it crashes). Pass `-NoLyrics` to disable online LRCLIB lyric lookups right from the first launch. If Cargo *is* installed and `cargo build` fails (for example, missing MSVC C++ build tools), the script stops safely without replacing an existing install. If Cargo is not installed at all, it reuses an existing release binary or falls back to [`pc/k15-pc-sync.ps1`](../pc/k15-pc-sync.ps1) (keep the repo folder in place if you use the PowerShell fallback).
 
 | Feature | Native Rust | PowerShell fallback |
 |---|---|---|
@@ -60,7 +60,7 @@ Running [`pc/install-autostart.ps1`](../pc/install-autostart.ps1) compiles the n
 
 ### Companion flags (native Rust)
 
-The installer only sets `-K15Host`. To add extra flags permanently, open Task Scheduler → `FiiO-K15-PC-Sync` → **Actions → Edit**, keep `--host YOUR_K15_IP`, append what you want, and restart the task. (Re-running the installer resets arguments back to `--host` only. Don't run a second manual copy alongside the task.)
+The installer sets `--host` (and `--no-lyrics` if `-NoLyrics` is passed). To add extra flags permanently, open Task Scheduler → `FiiO-K15-PC-Sync` → **Actions → Edit**, keep `--host YOUR_K15_IP`, append what you want, and restart the task. (Re-running the installer resets manual arguments back to `--host` / optional `--no-lyrics`. Don't run a second manual copy alongside the task.)
 
 ```text
 --host YOUR_K15_IP --device k15 --app spotify
@@ -78,9 +78,9 @@ The installer only sets `-K15Host`. To add extra flags permanently, open Task Sc
 
 Without `--app`, the companion stays locked onto whichever app is currently playing, prefers dedicated music players over browsers, and remembers the last paused app so IR Play still works. Keep in mind that `--app` chooses where **metadata/controls** come from, while WASAPI loopback captures **all audio going to the selected output device** (and WASAPI Exclusive mode will make loopback silent). The Format row shows the Windows shared mix rate, not necessarily the file's native sample rate.
 
-### Launching manually without lyrics
+### Launching without lyrics
 
-If you never want a lyric request sent even on first launch, skip the autostart installer and run it directly:
+Pass `-NoLyrics` to the autostart installer (`.\pc\install-autostart.ps1 -K15Host $env:K15_HOST -NoLyrics`), or launch the binary manually:
 
 ```powershell
 cargo build --release --locked --manifest-path pc/k15-pc-sync/Cargo.toml
@@ -136,12 +136,12 @@ web_enable=1
 | `knob_enable` | `0` = off, `1` = enabled |
 | `knob_mode` | `0` = Gradient, `1` = Split, `2` = Solid |
 | `govee_enable` | `0` = off, `1` = sync selected Govee lights |
-| `govee_ui` | `1` = show Govee controls (default), `0` = completely disable & hide Govee |
+| `govee_ui` | `1` = show Govee controls (default), `0` = disable Govee completely, cancel active scans/syncs, omit devices from web status, and center Knob Lighting on the K15 Lights screen |
 | `fft_curve` | `0` = split bars, `1` = stereo curves |
 | `auto_usb` | `0` = manual open, `1` = auto-open USB Now Playing when a track starts playing |
-| `ambient_bg` | `0` = plain stock background, `5–45` = soft blurred artwork backdrop strength (%) |
+| `ambient_bg` | `0` = plain stock background, `5–45` = soft blurred artwork backdrop strength (%) (scaled to `0.72×` on light FiiO themes for text readability) |
 | `simple_default` | `0` = full controls on USB open, `1` = open straight into Simple Lyrics view |
-| `lyrics_offset` | `-2000` to `+2000` ms fine-tune added to lyric cue timing |
+| `lyrics_offset` | `-2000` to `+2000` ms fine-tune (`+` shows lyrics earlier, `-` shows them later, on top of the built-in 150 ms vocal downbeat lead) |
 | `vol_style` | `0` = Stock FiiO volume screen (default), `1` = Compact HUD, `2` = Top Bar Only |
 | `color_mode` | `0` = follow Album Art, `1` = lock to Custom Static Colors (`custom_c1` / `custom_c2`) |
 | `custom_c1`, `custom_c2` | 6-digit hex RGB colors for Custom Color mode |

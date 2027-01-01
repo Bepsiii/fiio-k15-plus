@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [K15 notes](FINDINGS.md) · [Testing & dev notes](TESTING.md) · [User guide](GUIDE.md)
 
-Architecture and protocol reference for **K15+ v1.6.0** on FiiO K15 **v159**. Platform groundwork by [aundhe1m/fiio-k15-doom](https://github.com/aundhe1m/fiio-k15-doom) ([device.md](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/device.md)).
+Architecture and protocol reference for **K15+ v1.6.1** on FiiO K15 **v159**. Platform groundwork by [aundhe1m/fiio-k15-doom](https://github.com/aundhe1m/fiio-k15-doom) ([device.md](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/device.md)).
 
 ## Runtime overview
 
@@ -32,7 +32,7 @@ USB audio goes directly over USB from Windows to the DAC; the diagram above show
 | **OS** | Linux `4.4.94 SMP PREEMPT`, glibc `2.29`, dynamic loader `/lib/ld-linux-mipsn8.so.1` |
 | **RAM** | 128 MB installed (~117 MB usable) |
 | **Storage** | Read-only SquashFS root, writable UBIFS `/usr/data`, RAM tmpfs `/tmp` & `/dev/shm` |
-| **Sysconfig DB** | `/usr/data/fiio/db/sysconfig.db` (opened read-only with `immutable=1` for `INPUT_MODE` and `RGB_LEVEL`) |
+| **Sysconfig DB** | `/usr/data/fiio/db/sysconfig.db` (opened read-only with `immutable=1` for `INPUT_MODE`, `RGB_LEVEL`, and `MAX_VOL` with fallback to `100`) |
 | **Input IDs** | `1` = USB DAC, `7` = Streaming, `8` = Local Play |
 | **Framebuffer** | `/dev/fb0`, 240 × 1020 physical portrait (3060 virtual height = 3 pages), 32-bit BGRX |
 | **Font & themes** | `mmap` read-only `/usr/project/config/fonts/SourceHanSans-Regular.ttc`; theme index `0–6` in `/usr/data/fiio/theme` |
@@ -110,9 +110,9 @@ From `/usr/data/fiio/log/fiio_player.log`: `k15-spec` watches `get mcu report vo
 
 [`k15-spec`](../src/k15-spec.c) renders into a 1020 × 240 landscape canvas and rotates tiles via [`k15_fb.h`](../src/k15_fb.h) into portrait `/dev/fb0` pages 1 and 2 (`idx = x * 240 + (239 - y)`, 979,200 bytes/page), leaving page 0 to FiiO.
 
-- **Live top bar:** Copies FiiO's status bar straight off page 0 (on USB Now Playing, columns `38..369` shift to `254..585` to clear the 240×240 edge-to-edge cover while `620..1019` stay in place).
+- **Live top bar & native volume handoff:** Copies FiiO's verified status bar off page 0 (on USB Now Playing, columns `38..369` shift to `254..585` to clear the 240×240 edge-to-edge cover while `620..1019` stay in place, chroma-blended cleanly over `ambient_bg`). When `vol_style=0` (default) and a volume event fires, `k15-spec` checks page 0's top-bar region and hands off to page 0 while FiiO displays `Current Volume`, panning back once two consecutive samples confirm the status bar returned (consuming any first tap used to dismiss it).
 - **Per-page dirty rects:** Each back page tracks its own pending bounding box and rotates in 16×16 tiles. Only the presented page's damage clears after a successful `FBIOPAN_DISPLAY`, preventing stale ghost frames across page flips.
-- **Cheap animations:** Title marquee uses a cached alpha strip (freezes cleanly on pause), cover art crossfades over 240 ms, and optional `ambient_bg=1` upscales a 2-pass blurred 32×16 color grid (2 KiB).
+- **Cheap animations:** Title marquee uses a cached alpha strip (freezes cleanly on pause), cover art crossfades over 240 ms, and optional `ambient_bg` (`5–45%`, scaled `0.72×` on light themes) upscales a 2-pass blurred 32×16 color grid (2 KiB).
 
 ## Audio & spectrum math
 
@@ -176,22 +176,22 @@ Touch actions go from `k15-spec` to `k15-spotbridge` via `/tmp/k15-pc-ctl.sock` 
 
 - **Palette extraction:** 24-bin hue analysis over the decoded 240×240 cover extracts vibrant Primary and Accent colors, scaled by FiiO's `RGB_LEVEL` and crossfaded over ~500 ms.
 - **Knob WS2812 driver:** Writes indices `0..5` to `/dev/ws2812_pwm` via `ioctl 0x8004ef03` (`{index, count=1, r, g, b, pad}`), then latches `/sys/devices/platform/ahb2/134c0000.pwm/` (`config="1 2 2"`, `enable="1"`, 5 ms, `enable="0"`).
-- **Govee LAN:** Multicast discovery (`239.255.255.250:4001`, replies on UDP `4002`) runs in a short-lived background child process and reconciles lights by stable hardware ID. Color updates run under a file lock + generation counter, query live `devStatus` on UDP `4003`, re-check config, and only send `colorwc` when `onOff == 1`.
+- **Govee LAN & config transactions:** Multicast discovery (`239.255.255.250:4001`, replies on UDP `4002`) runs in a short-lived background child process, returns only raw freshly observed devices (`k15_govee_scan_msg_t`), and reconciles them once in the parent under a shared config lock (`/tmp/k15-cfg.lock`, `lights_cfg_transact`) with PID-unique atomic temp files so concurrent touchscreen/web writes never clobber one another or resurrect forgotten lamps. Color updates run under `/tmp/k15-govee.lock` + generation counter, query live `devStatus` on UDP `4003`, re-check both `govee_ui` and `govee_enable`, and only send `colorwc` when `onOff == 1`.
 
 ## Embedded Web Configurator (TCP 15444)
 
 [`k15_web.h`](../src/k15_web.h) · [`k15_web_proto.h`](../src/k15_web_proto.h)
 
-Runs directly inside `k15-spotbridge`'s `poll()` loop with 4 fixed short-lived client slots (`Connection: close`, 3 s idle timeout, zero heap allocations). `GET /` serves a self-contained ~19 KB dark HTML/CSS/JS UI directly from `.rodata` with no external dependencies.
+Runs directly inside `k15-spotbridge`'s `poll()` loop with 4 fixed short-lived client slots (`Connection: close`, 3 s absolute connection lifetime, fixed static per-client buffers). `GET /` serves a self-contained ~19 KB dark HTML/CSS/JS UI directly from `.rodata` with no external dependencies, constructing dynamic Govee and preset controls via DOM APIs and sending `Content-Security-Policy` + `X-Content-Type-Options: nosniff`. `/proc` CPU/RAM/uptime telemetry is sampled on demand (at most 1 Hz) only while a browser has polled within the last 10 seconds.
 
 - `GET /` — Web configurator UI (live K15 CPU/RAM/uptime gauges, Color Studio with 6-LED knob preview + presets, Display/Volume/Govee settings)
-- `GET /api/status` — Live input, CPU %, RAM used/total, uptime, Now Playing info, colors, settings, and Govee devices (JSON)
-- `POST /api/config` — Updates validated `lights.conf` fields (`knob_enable`, `knob_mode`, `govee_enable`, `govee_ui`, `fft_curve`, `auto_usb`, `ambient_bg`, `simple_default`, `lyrics_offset`, `vol_style`, `color_mode`, `custom_c1`, `custom_c2`)
-- `POST /api/govee` — Updates one Govee slot (`enabled`, `role`, sanitized `alias`, or `action=delete`) with device-ID conflict checking
-- `POST /api/scan` — Spawns a short-lived non-blocking forked Govee scan / status worker over a pipe
-- `POST /api/ctl` — Sends validated `p`, `n`, or `b` transport commands
+- `GET /api/status` — Live input, CPU %, RAM used/total, uptime, Now Playing info, colors, settings, and Govee devices (JSON; omits Govee devices when `govee_ui=0`)
+- `POST /api/config` — Transactionally updates strictly validated `lights.conf` fields (`knob_enable`, `knob_mode`, `govee_enable`, `govee_ui`, `fft_curve`, `auto_usb`, `ambient_bg`, `simple_default`, `lyrics_offset`, `vol_style`, `color_mode`, `custom_c1`, `custom_c2`), returning `400` on invalid values and `500` if disk save fails
+- `POST /api/govee` — Transactionally updates one Govee slot (`enabled`, `role`, sanitized `alias`, or `action=delete`) with device-ID conflict checking (`409` if disabled or mismatched)
+- `POST /api/scan` — Spawns a short-lived non-blocking forked Govee scan / status worker over a pipe (`409` if `govee_ui=0`)
+- `POST /api/ctl` — Queues validated `p`, `n`, or `b` transport commands (returns `409` when no active controllable playback source is available)
 
-All `POST` endpoints require `X-K15: 1` (blocks cross-site browser CSRF) and strict `Content-Length <= 1024` form-urlencoded bodies. Setting `web_enable=0` in `lights.conf` closes the listening socket completely.
+All `POST` endpoints require `X-K15: 1` (blocks cross-site browser CSRF), valid `HTTP/1.0` or `HTTP/1.1` framing (rejecting duplicate `Content-Length` and `Transfer-Encoding`), `application/x-www-form-urlencoded` (`415` otherwise), and `Content-Length <= 1024`. Setting `web_enable=0` in `lights.conf` closes the listening socket completely.
 
 ## Supervision & flash/RAM care
 

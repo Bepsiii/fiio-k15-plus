@@ -192,7 +192,7 @@ static inline int govee_unique(const lights_cfg_t *cfg, int i) {
 }
 
 static inline int govee_send_allowed(const lights_cfg_t *cfg, const govee_dev_t *queried) {
-    if (!cfg->govee_enable || queried->power_on != 1 || !queried->enabled) return 0;
+    if (!cfg->govee_ui || !cfg->govee_enable || queried->power_on != 1 || !queried->enabled) return 0;
     int i = govee_find_match_idx(cfg, queried->id, queried->ip);
     if (i < 0 || !govee_unique(cfg, i)) return 0;
     const govee_dev_t *g = &cfg->govee[i];

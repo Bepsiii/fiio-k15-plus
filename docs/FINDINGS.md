@@ -34,6 +34,9 @@ Stock `mq_ui` has fixed screens for media info and VU meters, but no way to draw
 
 One sneaky gotcha with alternating pages 1 and 2: if you only repaint a changed rectangle (like a scrolling title, seek thumb, or disappearing volume popup) onto the current back page, the *other* page still has pixels from two frames ago, causing flickering ghost frames. `k15_fb.h` fixes this by keeping a separate dirty bounding box for each back page and only clearing a page's damage after `FBIOPAN_DISPLAY` actually succeeds.
 
+### Showing FiiO's real `Current Volume` screen during overlays
+When you turn the volume knob while a custom K15+ screen is displayed on page 1/2, `mq_ui` still draws FiiO's native full-width `Current Volume` screen onto page 0 (replacing the normal top status bar). `k15-spec` watches volume updates in `fiio_player.log` and checks page 0's right-side top-bar region (`x=740..995, y=12..33`) against the sampled background: once the status bar disappears, it temporarily pans `/dev/fb0` to page 0 so the real FiiO volume screen shows cleanly, and pans back to page 1/2 once two consecutive checks confirm the top bar has returned (or after a timeout or a deliberate screen tap, which consumes that first tap so it doesn't accidentally hit an underlying control).
+
 *(Side note on framebuffer dumps: one full landscape/portrait page is `1020 × 240 × 4 = 979,200` bytes, and all three virtual pages are `2,937,600` bytes. Dumping page 0 alone will just show the stock screen even while a K15+ overlay is up on page 1 or 2.)*
 
 ## Audio & Windows quirks

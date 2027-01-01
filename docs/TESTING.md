@@ -19,7 +19,7 @@
 
 ## Running tests locally
 
-Run these from the repo root (Zig `0.17.1` matches CI). None of them touch the K15.
+Run these from the repo root (CI pins Zig `0.17.1` and `nothings/stb` at commit `f1c79c02822848a9bed4315b12c8c8f3761e1296` inside `build.ps1` / `build.sh`). None of these tests touch the K15.
 
 ### C tests (Windows)
 
@@ -38,7 +38,7 @@ mkdir -p out
 zig cc -O2 -Wall -Wextra -Isrc -o out/test_k15 tests/test_k15.c -lm && ./out/test_k15
 ```
 
-This tests the real production headers directly: `S24_3LE` decoding, PC command validation, UTF-8 truncation, Govee ID/DHCP reconciliation and dispatch policy, synced lyric lookup (with signed offset), touch hitboxes, `auto_usb` transitions, HTTP/CSRF/form/JSON/alias parsing (`k15_web_proto.h`), framebuffer dirty-rect rotation + failed-pan recovery (verifying page 0 is never touched), and POSIX seqlock FFT SHM on Linux.
+This tests the real production headers directly: `S24_3LE` decoding, PC command validation, UTF-8 truncation, Govee ID/DHCP collision reconciliation and `govee_ui`/`govee_enable`/ON-only dispatch policy, synced lyric lookup (with signed offset underflow/overflow bounds), touch hitboxes, `auto_usb` transitions, strict HTTP/1.0–1.1 framing/CSRF/`415`/percent-decoding/JSON/alias parsing (`k15_web_proto.h`), framebuffer dirty-rect rotation + failed-pan recovery (verifying page 0 is never touched), and POSIX seqlock FFT SHM + locked transactional `lights.conf` concurrency/rollback on Linux.
 
 ### Rust companion tests & release build
 
@@ -61,7 +61,8 @@ Keep the volume low before testing audio changes:
 - **Spotify Connect:** Check track title, progress, cover art, pause/resume, skips, same-album track changes, and VU needles settling on pause.
 - **USB controls & seek:** Drag the progress bar, verify seek accuracy, and test track-change-mid-drag (old seek shouldn't jump the new track).
 - **Simple mode & lyrics:** Check a song with synced lyrics, an instrumental/unmatched track, live scrubbing, and volume HUD readability.
-- **Framebuffer & themes:** Cycle Bars, Curves, Lights, and USB; trigger volume during title scroll and art fade; switch inputs to confirm a clean return to page 0.
+- **Framebuffer, volume & themes:** Cycle Bars, Curves, Lights, and USB; trigger volume during title scroll, art fade, and FFT (verify first tap on Stock FiiO volume screen dismisses it without activating underlying buttons, and Compact/Top Bar modes keep full 50 fps FFT pacing); switch inputs to confirm a clean return to page 0.
+- **Web configurator:** Open `http://<K15_IP>:15444`, check live CPU/RAM gauges, toggle settings concurrently with K15 touchscreen edits, verify Govee hide/disable (`govee_ui=0`) centers Knob Lighting and omits Govee devices, and verify Custom Static Colors persist across pauses and input switches.
 - **Endpoint & app targeting:** Switch Windows default output while K15 stays connected, and test `--app` / `--device` independently.
 - **Lights:** Confirm only ON + selected Govee lights change color (OFF/unreachable lights stay untouched), and check role cycling, scanning, and disabling.
 - **Endurance:** Sleep/wake the PC, verify clean reconnect, and check `/tmp` sizes after a longer listening session.

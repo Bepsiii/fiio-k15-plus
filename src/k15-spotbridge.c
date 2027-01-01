@@ -104,15 +104,16 @@ static int mq_send_str(const char *queue, const char *msg) {
     return rc;
 }
 
-static void send_spot_cmd(const char *cmd) {
-    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (fd < 0) return;
+static int send_spot_cmd(const char *cmd) {
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, SOCK_PATH, sizeof(addr.sun_path) - 1);
-    sendto(fd, cmd, strlen(cmd), 0, (struct sockaddr *)&addr, sizeof(addr));
+    ssize_t w = sendto(fd, cmd, strlen(cmd), MSG_DONTWAIT, (struct sockaddr *)&addr, sizeof(addr));
     close(fd);
+    return (w >= 0) ? 0 : -1;
 }
 
 static int query_sysconfig(int *input_mode, int *rgb_level, int force) {
@@ -411,7 +412,7 @@ static void cancel_govee_sync(void) {
 }
 
 static void request_govee_sync(const lights_cfg_t *cfg, const uint8_t c1[3], const uint8_t c2[3]) {
-    if (!cfg->govee_enable || cfg->govee_count <= 0) {
+    if (!cfg->govee_ui || !cfg->govee_enable || cfg->govee_count <= 0) {
         cancel_govee_sync();
         return;
     }
@@ -1195,6 +1196,9 @@ int main(int argc, char **argv) {
     // Smooth 30 fps WS2812 knob LED crossfade state
     uint8_t led_cur[6][3], led_start[6][3], led_target[6][3];
     static const uint8_t stock_blue[3] = { 0, 140, 255 };
+    uint8_t last_state_c1[3] = { 0, 140, 255 };
+    uint8_t last_state_c2[3] = { 0, 140, 255 };
+    lights_write_colors(stock_blue, stock_blue);
     k15_ws2812_targets(KNOB_MODE_PRIMARY, rgb_level, stock_blue, stock_blue, led_cur);
     memcpy(led_start, led_cur, sizeof(led_cur));
     memcpy(led_target, led_cur, sizeof(led_cur));
@@ -1343,7 +1347,7 @@ int main(int argc, char **argv) {
         int want_govee_refresh = 0;
         if (pc_active != prev_pc_active) {
             prev_pc_active = pc_active;
-            if (input_mode == 1) {
+            if (input_mode == 1 && !lcfg.color_mode) {
                 want_led_refresh = 1;
                 if (pc_active) want_govee_refresh = 1;
                 else cancel_govee_sync();
@@ -1358,12 +1362,16 @@ int main(int argc, char **argv) {
                 meta_due_ms = now + 250;
                 cover_due_ms = now + 500;
                 last_cover_track[0] = '\0';
-                want_led_refresh = 1;
-                want_govee_refresh = 1;
+                if (!lcfg.color_mode) {
+                    want_led_refresh = 1;
+                    want_govee_refresh = 1;
+                }
             } else if (input_mode != prev_input_mode) {
-                want_led_refresh = 1;
-                if (input_mode == 1 && pc_active) want_govee_refresh = 1;
-                else cancel_govee_sync();
+                if (!lcfg.color_mode) {
+                    want_led_refresh = 1;
+                    if (input_mode == 1 && pc_active) want_govee_refresh = 1;
+                    else cancel_govee_sync();
+                }
             }
             if (rgb_level != prev_rgb_level && knobs_showing_art) {
                 want_led_refresh = 1;
@@ -1390,6 +1398,11 @@ int main(int argc, char **argv) {
                                      color_changed ||
                                      lcfg.govee_count != prev_lcfg.govee_count ||
                                      memcmp(lcfg.govee, prev_lcfg.govee, sizeof(lcfg.govee)) != 0);
+                if (!lcfg.govee_ui && prev_lcfg.govee_ui) {
+                    k15_web_cancel_scan(&web_srv);
+                    web_srv.govee_pwr_n = 0;
+                    cancel_govee_sync();
+                }
                 if (knob_changed) want_led_refresh = 1;
                 if (govee_changed) {
                     if (!lcfg.govee_ui || !lcfg.govee_enable) cancel_govee_sync();
@@ -1417,6 +1430,7 @@ int main(int argc, char **argv) {
             memset(&wctx, 0, sizeof(wctx));
             wctx.input_mode = input_mode;
             wctx.pc_connected = (g_pc_fd >= 0);
+            wctx.spot_active = active;
             if (input_mode == 1) {
                 wctx.np_source = g_pc_source[0] ? g_pc_source : "Windows PC";
                 wctx.np_state  = g_pc_st.state;
@@ -1436,10 +1450,13 @@ int main(int argc, char **argv) {
                 wctx.np_rate_milli = 1000;
                 wctx.np_lyrics = 0;
             }
-            const uint8_t *wc1 = stock_blue, *wc2 = stock_blue;
-            if (lcfg.color_mode) { wc1 = cust_c1; wc2 = cust_c2; }
-            else if (input_mode == 7 && active && g_spot_colors_valid) { wc1 = g_spot_c1; wc2 = g_spot_c2; }
-            else if (input_mode == 1 && pc_active && g_pc_colors_valid) { wc1 = g_pc_c1; wc2 = g_pc_c2; }
+            const uint8_t *art1 = stock_blue, *art2 = stock_blue;
+            if (input_mode == 7 && active && g_spot_colors_valid) { art1 = g_spot_c1; art2 = g_spot_c2; }
+            else if (input_mode == 1 && pc_active && g_pc_colors_valid) { art1 = g_pc_c1; art2 = g_pc_c2; }
+            memcpy(wctx.art_c1, art1, 3);
+            memcpy(wctx.art_c2, art2, 3);
+            const uint8_t *wc1 = lcfg.color_mode ? cust_c1 : art1;
+            const uint8_t *wc2 = lcfg.color_mode ? cust_c2 : art2;
             memcpy(wctx.c1, wc1, 3);
             memcpy(wctx.c2, wc2, 3);
 
@@ -1455,9 +1472,10 @@ int main(int argc, char **argv) {
             if (wact.want_led_refresh) want_led_refresh = 1;
             if (wact.want_govee_cancel) cancel_govee_sync();
             if (wact.want_govee_refresh) want_govee_refresh = 1;
-            if (wact.ctl_cmd[0]) {
-                if (input_mode == 1 && g_pc_fd >= 0) pc_send_cmd(wact.ctl_cmd);
-                else if (input_mode == 7 && active) send_spot_cmd(wact.ctl_cmd);
+            for (int ci = 0; ci < wact.ctl_n; ci++) {
+                char cstr[2] = { wact.ctl_cmds[ci], '\0' };
+                if (input_mode == 1 && g_pc_fd >= 0) pc_send_cmd(cstr);
+                else if (input_mode == 7 && active) send_spot_cmd(cstr);
             }
         }
 
@@ -1471,15 +1489,15 @@ int main(int argc, char **argv) {
             if (strcmp(st.state, "playing") == 0 && strcmp(prev_st.state, "playing") != 0) {
                 int before = input_mode;
                 query_sysconfig(&input_mode, &rgb_level, 1);
-                if (before != input_mode) {
+                if (before != input_mode && !lcfg.color_mode) {
                     want_led_refresh = want_govee_refresh = 1;
                     cancel_govee_sync();
                 }
-                if (g_spot_colors_valid) want_led_refresh = 1;
+                if (g_spot_colors_valid && !lcfg.color_mode) want_led_refresh = 1;
             }
 
             if (active) {
-                if (input_mode == 7 && clear_due_ms && g_spot_colors_valid &&
+                if (input_mode == 7 && !lcfg.color_mode && clear_due_ms && g_spot_colors_valid &&
                     st.cover && st.track[0] && !strcmp(last_cover_track, st.track))
                     want_govee_refresh = 1;
                 clear_due_ms = 0;
@@ -1523,7 +1541,7 @@ int main(int argc, char **argv) {
                 }
             } else {
                 if (!strcmp(prev_st.state, "playing") || !strcmp(prev_st.state, "paused")) {
-                    if (input_mode == 7) cancel_govee_sync();
+                    if (input_mode == 7 && !lcfg.color_mode) cancel_govee_sync();
                     // Keep the cached colours until the debounced cover clear.
                     // A short gap can resume the same track without a new JPEG.
                 }
@@ -1565,7 +1583,7 @@ int main(int argc, char **argv) {
                     last_cover_track[0] = '\0';
                     last_cover_mtime = 0;
                     last_ui_push_ms = now;
-                    if (knobs_showing_art) {
+                    if (knobs_showing_art && !lcfg.color_mode) {
                         // Restore stock blue softly when Spotify stops
                         memcpy(led_start, led_cur, sizeof(led_cur));
                         k15_ws2812_targets(KNOB_MODE_PRIMARY, rgb_level, stock_blue, stock_blue, led_target);
@@ -1675,9 +1693,21 @@ int main(int argc, char **argv) {
             act_c1 = g_pc_c1; act_c2 = g_pc_c2;
         }
 
+        // Keep /tmp/k15-lights.state synced with actual displayed palette for k15-spec previews
+        {
+            const uint8_t *eff_c1 = (act_c1 && (lcfg.knob_enable || (lcfg.govee_ui && lcfg.govee_enable)))
+                                  ? act_c1 : stock_blue;
+            const uint8_t *eff_c2 = (act_c2 && (lcfg.knob_enable || (lcfg.govee_ui && lcfg.govee_enable)))
+                                  ? act_c2 : stock_blue;
+            if (memcmp(eff_c1, last_state_c1, 3) != 0 || memcmp(eff_c2, last_state_c2, 3) != 0) {
+                memcpy(last_state_c1, eff_c1, 3);
+                memcpy(last_state_c2, eff_c2, 3);
+                lights_write_colors(eff_c1, eff_c2);
+            }
+        }
+
         if (want_led_refresh) {
             if (act_c1 && lcfg.knob_enable) {
-                lights_write_colors(act_c1, act_c2);
                 memcpy(led_start, led_cur, sizeof(led_cur));
                 k15_ws2812_targets(lcfg.knob_mode, rgb_level, act_c1, act_c2, led_target);
                 led_fade_step = 1;
@@ -1693,7 +1723,6 @@ int main(int argc, char **argv) {
         }
         if (want_govee_refresh) {
             if (act_c1 && lcfg.govee_ui && lcfg.govee_enable) {
-                lights_write_colors(act_c1, act_c2);
                 request_govee_sync(&lcfg, act_c1, act_c2);
             } else {
                 cancel_govee_sync();

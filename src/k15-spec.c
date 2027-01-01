@@ -196,7 +196,10 @@ static uint64_t g_vol_event_ms = 0;
 static uint64_t g_vol_until_ms = 0;
 static int g_vol_dirty = 0;
 static int g_vol_panned_page0 = 0;
+static int g_vol_tb_ok_cnt = 0;
+static int g_vol_pan_retry = 0;
 static int g_ui_dirty = 1;
+static struct stat g_cfg_stat;
 
 // Optimistic seek hold + live track-locked drag-to-seek preview state
 static uint64_t g_seek_hold_until_ms = 0;
@@ -570,24 +573,40 @@ static int query_fiio_input_mode(int force) {
         sb.st_mtime == last_mtime && sb.st_size == last_size && sb.st_ino == last_ino) {
         return cached;
     }
-    FILE *p = popen("sqlite3 'file:/usr/data/fiio/db/sysconfig.db?immutable=1' 'select INPUT_MODE,MAX_VOL from SYSCONFIG;' 2>/dev/null", "r");
-    if (!p) return -1;
-    char buf[48] = "";
     int val = -1;
-    if (fgets(buf, sizeof(buf), p)) {
-        int m = -1, mv = 100;
-        if (sscanf(buf, "%d|%d", &m, &mv) >= 1 && m >= 0) {
-            val = m;
-            cached = m;
-            if (mv >= 60 && mv <= 120) g_max_vol = mv;
-            if (stat("/usr/data/fiio/db/sysconfig.db", &sb) == 0) {
-                last_mtime = sb.st_mtime;
-                last_size  = sb.st_size;
-                last_ino   = sb.st_ino;
+    int mv = 100;
+    FILE *p = popen("sqlite3 'file:/usr/data/fiio/db/sysconfig.db?immutable=1' 'select INPUT_MODE,MAX_VOL from SYSCONFIG;' 2>/dev/null", "r");
+    if (p) {
+        char buf[48] = "";
+        if (fgets(buf, sizeof(buf), p)) {
+            int m = -1, raw_mv = -1;
+            int got = sscanf(buf, "%d|%d", &m, &raw_mv);
+            if (got >= 1 && m >= 0) {
+                val = m;
+                if (got == 2 && raw_mv >= 60 && raw_mv <= 120) mv = raw_mv;
             }
         }
+        pclose(p);
     }
-    pclose(p);
+    if (val < 0) {
+        // Fallback if a future firmware changes or drops MAX_VOL column
+        p = popen("sqlite3 'file:/usr/data/fiio/db/sysconfig.db?immutable=1' 'select INPUT_MODE from SYSCONFIG;' 2>/dev/null", "r");
+        if (p) {
+            char buf[32] = "";
+            int m = -1;
+            if (fgets(buf, sizeof(buf), p) && sscanf(buf, "%d", &m) == 1 && m >= 0) val = m;
+            pclose(p);
+        }
+    }
+    if (val >= 0) {
+        cached = val;
+        g_max_vol = mv;
+        if (stat("/usr/data/fiio/db/sysconfig.db", &sb) == 0) {
+            last_mtime = sb.st_mtime;
+            last_size  = sb.st_size;
+            last_ino   = sb.st_ino;
+        }
+    }
     return val;
 }
 
@@ -1148,7 +1167,7 @@ static int page0_has_topbar(void) {
 
 static void refresh_topbar_cache(void) {
     if (!fb_mem) return;
-    if (g_topbar_cache_ok && !page0_has_topbar()) return;
+    if (!page0_has_topbar()) return;
     for (int sx = 0; sx < SCR_W; sx++) {
         const uint32_t *col = fb_mem + (size_t)sx * PANEL_W;
         for (int sy = 0; sy < TOPBAR_H; sy++)
@@ -1279,6 +1298,7 @@ static void build_bg_cache(int theme_idx, uint32_t bg_rgb) {
     }
     cur_theme_idx = theme_idx;
     cur_bg = bg_rgb;
+    g_topbar_cache_ok = 0;
     const fiio_palette_t *pal = &k_themes[theme_idx];
 
     int bgr = (bg_rgb >> 16) & 255, bgg = (bg_rgb >> 8) & 255, bgb = bg_rgb & 255;
@@ -1506,9 +1526,42 @@ static void render_lights_ui(void) {
                            lights_scanning ? "Scanning" : "Scan", acc, 250);
     }
 
-    // Clean horizontal & vertical hairline dividers
+    // Clean horizontal divider (plus vertical center divider only when Govee column is active)
     fill_rect(canvas, 26, 89, 968, 1, hairline, 255);
-    fill_rect(canvas, 509, 102, 1, 122, hairline, 255);
+    if (g_lcfg.govee_ui) fill_rect(canvas, 509, 102, 1, 122, hairline, 255);
+
+    static const char *mode_lbl[3] = { "Gradient", "Split", "Solid" };
+    if (!g_lcfg.govee_ui) {
+        // Centered Knob Lighting layout using full freed width when Govee is disabled
+        draw_text(canvas, &f_sys, 28.0f, 244, 104, "Knob Lighting", col_txt, 250);
+        draw_fiio_switch(canvas, 710, 104, 70, 32, g_lcfg.knob_enable, acc, track, knob_c);
+
+        fill_rrect(canvas, 240, 156, 540, 48, 12, surf, 255);
+        for (int m = 0; m < 3; m++) {
+            int sx = 246 + m * 177;
+            int sw = 174;
+            int active = g_lcfg.knob_enable && (g_lcfg.knob_mode == m);
+            if (active) fill_rrect(canvas, sx, 160, sw, 40, 9, acc, 255);
+            draw_centered_text(canvas, 26.0f, sx, 160, sw, 40, mode_lbl[m],
+                               active ? acc_txt : col_sub, 255);
+        }
+
+        int px = 246, py = 214, pw = 528, ph = 6;
+        if (!g_lcfg.knob_enable) {
+            fill_rrect(canvas, px, py, pw, ph, 3, track, 180);
+        } else if (g_lcfg.knob_mode == KNOB_MODE_COMBINED) {
+            for (int k = 0; k < pw; k++) {
+                float t = (float)k / (float)(pw - 1);
+                fill_rect(canvas, px + k, py, 1, ph, lerp_rgb(c1_u32, c2_u32, t), 245);
+            }
+        } else if (g_lcfg.knob_mode == KNOB_MODE_SPLIT) {
+            fill_rrect(canvas, px, py, pw / 2 - 4, ph, 3, c1_u32, 245);
+            fill_rrect(canvas, px + pw / 2 + 4, py, pw / 2 - 4, ph, 3, c2_u32, 245);
+        } else {
+            fill_rrect(canvas, px, py, pw, ph, 3, c1_u32, 245);
+        }
+        return;
+    }
 
     // ================= LEFT COLUMN: KNOB LIGHTING (x=28..484) =================
     draw_text(canvas, &f_sys, 28.0f, 30, 104, "Knob Lighting", col_txt, 250);
@@ -1516,7 +1569,6 @@ static void render_lights_ui(void) {
 
     // Unified sleek FiiO 3-segment selector (x=28..482, y=156..204)
     fill_rrect(canvas, 28, 156, 454, 48, 12, surf, 255);
-    static const char *mode_lbl[3] = { "Gradient", "Split", "Solid" };
     for (int m = 0; m < 3; m++) {
         int sx = 32 + m * 150;
         int sw = 146;
@@ -1545,12 +1597,6 @@ static void render_lights_ui(void) {
     static const char *role_lbl[4] = { "Auto", "Prim", "Acc", "Mix" };
     // ================= RIGHT COLUMN: GOVEE LIGHTING (x=536..992) =================
     draw_text(canvas, &f_sys, 28.0f, 536, 104, "Govee Lighting", col_txt, 250);
-    if (!g_lcfg.govee_ui) {
-        fill_rrect(canvas, 536, 154, 456, 68, 12, surf, 255);
-        draw_centered_text(canvas, 22.0f, 536, 154, 456, 68,
-                           "Disabled (enable in Web UI)", col_sub, 235);
-        return;
-    }
     if (g_lcfg.govee_count > 4) {
         if (lights_govee_page > 1) lights_govee_page = 0;
         fill_rrect(canvas, 842, 104, 68, 32, 16, surf, 255);
@@ -1635,12 +1681,6 @@ static int in_box(int x, int y, int bx, int by, int bw, int bh) {
     return (x >= bx && x < bx + bw && y >= by && y < by + bh);
 }
 
-typedef struct {
-    lights_cfg_t cfg;
-    int save_needed;
-    lights_cfg_t original;
-} scan_result_t;
-
 static void cancel_govee_bg_scan(void) {
     if (g_scan_pipe_fd >= 0) {
         close(g_scan_pipe_fd);
@@ -1656,9 +1696,14 @@ static void cancel_govee_bg_scan(void) {
 
 static void start_govee_bg_job(int full_scan, int wait_ms) {
     cancel_govee_bg_scan();
+    if (!g_lcfg.govee_ui) return;
     int pfd[2];
     if (pipe(pfd) != 0) return;
-    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    if (fcntl(pfd[0], F_SETFL, O_NONBLOCK) < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return;
+    }
     fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
     fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
 
@@ -1672,17 +1717,10 @@ static void start_govee_bg_job(int full_scan, int wait_ms) {
         for (int fd = 3; fd < 32; fd++) {
             if (fd != pfd[1]) close(fd);
         }
-        scan_result_t res;
-        res.cfg = res.original = snap;
-        res.save_needed = 0;
-        if (full_scan) {
-            int ch = govee_scan_and_merge(&res.cfg, wait_ms);
-            if (ch > 0) res.save_needed = 1;
-        } else {
-            govee_query_status(&res.cfg, wait_ms);
-        }
-        const uint8_t *p = (const uint8_t *)&res;
-        size_t rem = sizeof(res);
+        k15_govee_scan_msg_t msg;
+        govee_run_scan_msg(&snap, full_scan, wait_ms, &msg);
+        const uint8_t *p = (const uint8_t *)&msg;
+        size_t rem = sizeof(msg);
         while (rem > 0) {
             ssize_t w = write(pfd[1], p, rem);
             if (w <= 0) break;
@@ -1705,31 +1743,16 @@ static void start_govee_bg_job(int full_scan, int wait_ms) {
 
 static void poll_govee_bg_job(void) {
     if (g_scan_pipe_fd < 0) return;
-    static scan_result_t rx_buf;
+    static k15_govee_scan_msg_t rx_buf;
     uint8_t *dst = (uint8_t *)&rx_buf;
     for (;;) {
         ssize_t r = read(g_scan_pipe_fd, dst + g_scan_rx_got, sizeof(rx_buf) - g_scan_rx_got);
         if (r > 0) {
             g_scan_rx_got += (size_t)r;
             if (g_scan_rx_got >= sizeof(rx_buf)) {
-                // A manual config edit can land while discovery is in flight.
-                // Retain live preferences. Never restore a removed device from an old scan.
-                lights_cfg_t disk;
-                if (lights_load_cfg(&disk) == 0) g_lcfg = disk;
-                for (int i = 0; i < rx_buf.cfg.govee_count; i++) {
-                    const govee_dev_t *src = &rx_buf.cfg.govee[i];
-                    int found = govee_find_match_idx(&g_lcfg, src->id, src->ip);
-                    if (found >= 0) {
-                        strncpy(g_lcfg.govee[found].ip, src->ip, sizeof(g_lcfg.govee[found].ip) - 1);
-                        strncpy(g_lcfg.govee[found].sku, src->sku, sizeof(g_lcfg.govee[found].sku) - 1);
-                        if (src->id[0]) strncpy(g_lcfg.govee[found].id, src->id, sizeof(g_lcfg.govee[found].id) - 1);
-                        g_lcfg.govee[found].power_on = src->power_on;
-                    } else if (g_lcfg.govee_count < MAX_GOVEE_DEVS &&
-                               govee_find_match_idx(&rx_buf.original, src->id, src->ip) < 0) {
-                        g_lcfg.govee[g_lcfg.govee_count++] = *src;
-                    }
-                }
-                if (rx_buf.save_needed) lights_save_cfg(&g_lcfg);
+                int saved = 0;
+                govee_apply_scan_msg(&g_lcfg, &rx_buf, &saved);
+                if (saved) stat(LIGHTS_CFG_PATH, &g_cfg_stat);
                 curve_mode = g_lcfg.fft_curve;
                 g_scan_rx_got = 0;
                 close(g_scan_pipe_fd);
@@ -2209,6 +2232,57 @@ static void handle_usb_tap(int x, int y) {
     }
 }
 
+enum {
+    SPEC_MUT_KNOB_TOGGLE = 1,
+    SPEC_MUT_KNOB_MODE,
+    SPEC_MUT_GOVEE_TOGGLE,
+    SPEC_MUT_GOVEE_DEV_TOGGLE,
+    SPEC_MUT_GOVEE_DEV_ROLE,
+    SPEC_MUT_FFT_CURVE
+};
+
+typedef struct {
+    int op;
+    int val;
+    char dev_id[32];
+    char dev_ip[24];
+} spec_cfg_op_t;
+
+static int spec_cfg_mut(lights_cfg_t *fresh, void *ud) {
+    const spec_cfg_op_t *op = (const spec_cfg_op_t *)ud;
+    if (op->op == SPEC_MUT_KNOB_TOGGLE) {
+        fresh->knob_enable ^= 1;
+    } else if (op->op == SPEC_MUT_KNOB_MODE) {
+        fresh->knob_mode = op->val;
+        fresh->knob_enable = 1;
+    } else if (op->op == SPEC_MUT_GOVEE_TOGGLE) {
+        if (fresh->govee_ui) fresh->govee_enable ^= 1;
+        else fresh->govee_enable = 0;
+    } else if (op->op == SPEC_MUT_GOVEE_DEV_TOGGLE) {
+        if (!fresh->govee_ui) return 0;
+        int idx = govee_find_match_idx(fresh, op->dev_id, op->dev_ip);
+        if (idx >= 0) {
+            fresh->govee[idx].enabled ^= 1;
+            if (fresh->govee[idx].enabled) fresh->govee_enable = 1;
+        }
+    } else if (op->op == SPEC_MUT_GOVEE_DEV_ROLE) {
+        if (!fresh->govee_ui) return 0;
+        int idx = govee_find_match_idx(fresh, op->dev_id, op->dev_ip);
+        if (idx >= 0) fresh->govee[idx].role = (fresh->govee[idx].role + 1) % 4;
+    } else if (op->op == SPEC_MUT_FFT_CURVE) {
+        fresh->fft_curve = op->val ? 1 : 0;
+    }
+    return 0;
+}
+
+static void spec_apply_cfg_op(const spec_cfg_op_t *op) {
+    int changed = 0;
+    if (lights_cfg_transact(&g_lcfg, spec_cfg_mut, (void *)op, &changed) == 0 && changed) {
+        stat(LIGHTS_CFG_PATH, &g_cfg_stat);
+    }
+    curve_mode = g_lcfg.fft_curve ? 1 : 0;
+}
+
 static void handle_lights_tap(int x, int y) {
     // Header left "< FFT / Lights" or "< USB / Lights" -> back
     if (in_box(x, y, 16, 42, 240, 48)) {
@@ -2227,20 +2301,22 @@ static void handle_lights_tap(int x, int y) {
         }
         return;
     }
-    // Left row 1: Knob LEDs toggle switch
-    if (in_box(x, y, 24, 94, 468, 52)) {
-        g_lcfg.knob_enable ^= 1;
-        lights_save_cfg(&g_lcfg);
+    // Knob LEDs toggle switch & 3-segment mode bar (centered layout when Govee is hidden)
+    int knob_row_x = g_lcfg.govee_ui ? 24 : 236;
+    int knob_row_w = g_lcfg.govee_ui ? 468 : 552;
+    if (in_box(x, y, knob_row_x, 94, knob_row_w, 52)) {
+        spec_cfg_op_t op = { .op = SPEC_MUT_KNOB_TOGGLE };
+        spec_apply_cfg_op(&op);
         render_lights_ui();
         fb_present(canvas);
         return;
     }
-    // Left row 2: 3-segment Combined / Split / Primary bar
+    int seg_x0 = g_lcfg.govee_ui ? 28 : 240;
+    int seg_w  = g_lcfg.govee_ui ? 150 : 180;
     for (int m = 0; m < 3; m++) {
-        if (in_box(x, y, 28 + m * 150, 152, 150, 74)) {
-            g_lcfg.knob_mode = m;
-            g_lcfg.knob_enable = 1;
-            lights_save_cfg(&g_lcfg);
+        if (in_box(x, y, seg_x0 + m * seg_w, 152, seg_w, 74)) {
+            spec_cfg_op_t op = { .op = SPEC_MUT_KNOB_MODE, .val = m };
+            spec_apply_cfg_op(&op);
             render_lights_ui();
             fb_present(canvas);
             return;
@@ -2254,8 +2330,8 @@ static void handle_lights_tap(int x, int y) {
         return;
     }
     if (in_box(x, y, 528, 94, 474, 52)) {
-        g_lcfg.govee_enable ^= 1;
-        lights_save_cfg(&g_lcfg);
+        spec_cfg_op_t op = { .op = SPEC_MUT_GOVEE_TOGGLE };
+        spec_apply_cfg_op(&op);
         render_lights_ui();
         fb_present(canvas);
         return;
@@ -2267,16 +2343,19 @@ static void handle_lights_tap(int x, int y) {
         for (int i = 0; i < n; i++) {
             int gx = 536 + i * 234;
             if (in_box(x, y, gx + gw - 88, 190, 88, 36)) {
-                g_lcfg.govee[i].role = (g_lcfg.govee[i].role + 1) % 4;
-                lights_save_cfg(&g_lcfg);
+                spec_cfg_op_t op = { .op = SPEC_MUT_GOVEE_DEV_ROLE };
+                strncpy(op.dev_id, g_lcfg.govee[i].id, sizeof(op.dev_id) - 1);
+                strncpy(op.dev_ip, g_lcfg.govee[i].ip, sizeof(op.dev_ip) - 1);
+                spec_apply_cfg_op(&op);
                 render_lights_ui();
                 fb_present(canvas);
                 return;
             }
             if (in_box(x, y, gx, 150, gw, 76)) {
-                g_lcfg.govee[i].enabled ^= 1;
-                if (g_lcfg.govee[i].enabled) g_lcfg.govee_enable = 1;
-                lights_save_cfg(&g_lcfg);
+                spec_cfg_op_t op = { .op = SPEC_MUT_GOVEE_DEV_TOGGLE };
+                strncpy(op.dev_id, g_lcfg.govee[i].id, sizeof(op.dev_id) - 1);
+                strncpy(op.dev_ip, g_lcfg.govee[i].ip, sizeof(op.dev_ip) - 1);
+                spec_apply_cfg_op(&op);
                 render_lights_ui();
                 fb_present(canvas);
                 return;
@@ -2292,15 +2371,18 @@ static void handle_lights_tap(int x, int y) {
             int gx = 536 + (k % 2) * 234;
             int gy = 152 + (k / 2) * 38;
             if (in_box(x, y, gx + 156, gy, 66, 36)) {
-                g_lcfg.govee[i].role = (g_lcfg.govee[i].role + 1) % 4;
-                lights_save_cfg(&g_lcfg);
+                spec_cfg_op_t op = { .op = SPEC_MUT_GOVEE_DEV_ROLE };
+                strncpy(op.dev_id, g_lcfg.govee[i].id, sizeof(op.dev_id) - 1);
+                strncpy(op.dev_ip, g_lcfg.govee[i].ip, sizeof(op.dev_ip) - 1);
+                spec_apply_cfg_op(&op);
                 g_ui_dirty = 1;
                 return;
             }
             if (in_box(x, y, gx, gy, 156, 36)) {
-                g_lcfg.govee[i].enabled ^= 1;
-                if (g_lcfg.govee[i].enabled) g_lcfg.govee_enable = 1;
-                lights_save_cfg(&g_lcfg);
+                spec_cfg_op_t op = { .op = SPEC_MUT_GOVEE_DEV_TOGGLE };
+                strncpy(op.dev_id, g_lcfg.govee[i].id, sizeof(op.dev_id) - 1);
+                strncpy(op.dev_ip, g_lcfg.govee[i].ip, sizeof(op.dev_ip) - 1);
+                spec_apply_cfg_op(&op);
                 render_lights_ui();
                 fb_present(canvas);
                 return;
@@ -2461,7 +2543,10 @@ static void close_spec(int animate) {
     g_seek_dragging = 0;
     g_usb_pressed_btn = 0;
     g_usb_canvas_ready = 0;
+    g_topbar_cache_ok = 0;
     g_vol_panned_page0 = 0;
+    g_vol_tb_ok_cnt = 0;
+    g_vol_pan_retry = 0;
     g_vol_until_ms = 0;
     g_fft_need_reset = 1;
 }
@@ -2527,8 +2612,8 @@ int main(int argc, char **argv) {
     int prev_vol_active = 0;
     int fft_silent = 0;
     uint64_t last_cfg_poll = 0;
-    struct stat cfg_stat = {0};
-    stat(LIGHTS_CFG_PATH, &cfg_stat);
+    memset(&g_cfg_stat, 0, sizeof(g_cfg_stat));
+    stat(LIGHTS_CFG_PATH, &g_cfg_stat);
 
     while (!g_quit) {
         struct pollfd pfds[3];
@@ -2540,10 +2625,7 @@ int main(int argc, char **argv) {
         uint64_t t_pre = mono_ms();
         int poll_ms = 200; // Closed: touch/key wake poll() with 0 ms latency
         if (spec_visible) {
-            int vol_watch = (g_vol_panned_page0 || (g_vol_val >= 0 && t_pre < g_vol_until_ms));
-            if (vol_watch) {
-                poll_ms = 25;
-            } else if (lights_mode) {
+            if (lights_mode) {
                 poll_ms = prev_vol_active ? 30 : 120;
             } else if (usb_mode) {
                 int marq_moving = 0;
@@ -2564,6 +2646,10 @@ int main(int argc, char **argv) {
                     poll_ms = 1;
                 }
             }
+            int vol_watch = (g_lcfg.vol_style == 0 &&
+                             (g_vol_panned_page0 || g_vol_pan_retry ||
+                              (g_vol_val >= 0 && t_pre < g_vol_until_ms)));
+            if (vol_watch && poll_ms > 25) poll_ms = 25;
         }
         poll(pfds, (nfds_t)n, poll_ms);
         uint64_t now = mono_ms();
@@ -2575,9 +2661,9 @@ int main(int argc, char **argv) {
             last_cfg_poll = now;
             struct stat sb;
             if (!stat(LIGHTS_CFG_PATH, &sb) &&
-                (sb.st_ino != cfg_stat.st_ino || sb.st_size != cfg_stat.st_size ||
-                 sb.st_mtim.tv_sec != cfg_stat.st_mtim.tv_sec ||
-                 sb.st_mtim.tv_nsec != cfg_stat.st_mtim.tv_nsec)) {
+                (sb.st_ino != g_cfg_stat.st_ino || sb.st_size != g_cfg_stat.st_size ||
+                 sb.st_mtim.tv_sec != g_cfg_stat.st_mtim.tv_sec ||
+                 sb.st_mtim.tv_nsec != g_cfg_stat.st_mtim.tv_nsec)) {
                 lights_cfg_t cfg;
                 if (!lights_load_cfg(&cfg)) {
                     for (int i = 0; i < cfg.govee_count; ++i) {
@@ -2586,10 +2672,11 @@ int main(int argc, char **argv) {
                         if (old >= 0 && !strcmp(g_lcfg.govee[old].ip, g->ip))
                             g->power_on = g_lcfg.govee[old].power_on;
                     }
+                    if (!cfg.govee_ui) cancel_govee_bg_scan();
                     if (cfg.auto_usb != g_lcfg.auto_usb) g_auto = (k15_usb_auto_t){0};
                     curve_mode = cfg.fft_curve;
                     g_lcfg = cfg;
-                    cfg_stat = sb;
+                    g_cfg_stat = sb;
                     g_ui_dirty = 1;
                 }
             }
@@ -2606,6 +2693,7 @@ int main(int argc, char **argv) {
         if (cur_input_mode != prev_mode) {
             if (stroke_started) g_cancel_release = 1;
             g_auto = (k15_usb_auto_t){0};
+            g_topbar_cache_ok = 0;
             last_tap_ms = 0;
             close_spec(0);
         }
@@ -2615,6 +2703,8 @@ int main(int argc, char **argv) {
             while (read(key_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                 if (ev.type == EV_KEY && ev.value == 1 && ev.code == K15_KEY_MENU && spec_visible) {
                     g_vol_panned_page0 = 0;
+                    g_vol_tb_ok_cnt = 0;
+                    g_vol_pan_retry = 0;
                     g_vol_until_ms = 0;
                     if (cur_input_mode == 1) g_auto.dismissed = 1;
                     close_spec(0);
@@ -2632,16 +2722,25 @@ int main(int argc, char **argv) {
                 } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
                     down = (ev.value != 0);
                 } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                    int compact_vol_on = (g_lcfg.vol_style == 1 && g_vol_val >= 0 && now < g_vol_until_ms);
                     if (down && got_abs && raw_x >= 0 && raw_y >= 0) {
                         int sx = raw_y;
                         int sy = (PANEL_W - 1) - raw_x;
                         if (!stroke_started) {
                             stroke_started = 1;
                             if (g_vol_panned_page0 && spec_visible) {
+                                // Consume this entire touch stroke strictly to dismiss the stock volume screen
                                 g_vol_panned_page0 = 0;
+                                g_vol_tb_ok_cnt = 0;
                                 g_vol_until_ms = 0;
-                                fb_pan(1 + fb_cur);
+                                g_seek_dragging = 0;
+                                g_usb_pressed_btn = 0;
+                                g_cancel_release = 1;
+                                if (fb_pan(1 + fb_cur) != 0) g_vol_pan_retry = 1;
+                                else g_vol_pan_retry = 0;
+                                g_usb_canvas_ready = 0;
                                 g_ui_dirty = 1;
+                                continue;
                             }
                             start_x = cur_x = sx;
                             start_y = cur_y = min_y = max_y = sy;
@@ -2661,14 +2760,14 @@ int main(int argc, char **argv) {
                                     int btn = usb_hit_button(sx, sy);
                                     if (btn != g_usb_pressed_btn) {
                                         g_usb_pressed_btn = btn;
-                                        if (g_usb_canvas_ready && !(g_vol_val >= 0 && now < g_vol_until_ms)) {
+                                        if (g_usb_canvas_ready && !compact_vol_on) {
                                             usb_draw_buttons_region();
                                             fb_present_damaged(canvas);
                                         }
                                     }
                                 }
                             }
-                        } else {
+                        } else if (!g_cancel_release) {
                             cur_x = sx; cur_y = sy;
                             if (sy < min_y) min_y = sy;
                             if (sy > max_y) max_y = sy;
@@ -2676,7 +2775,7 @@ int main(int argc, char **argv) {
                                 (abs(cur_x - start_x) >= 24 || abs(cur_y - start_y) >= 24 ||
                                  usb_hit_button(cur_x, cur_y) != g_usb_pressed_btn)) {
                                 g_usb_pressed_btn = 0;
-                                if (g_usb_canvas_ready && !(g_vol_val >= 0 && now < g_vol_until_ms)) {
+                                if (g_usb_canvas_ready && !compact_vol_on) {
                                     usb_draw_buttons_region();
                                     fb_present_damaged(canvas);
                                 }
@@ -2690,7 +2789,7 @@ int main(int argc, char **argv) {
                                     int old_idx = g_usb_minimal
                                         ? k15_lrc_find_idx_offset(g_lrc, g_lrc_count, g_seek_drag_ms, g_lcfg.lyrics_offset) : -1;
                                     g_seek_drag_ms = ms;
-                                    if (g_usb_canvas_ready && !(g_vol_val >= 0 && now < g_vol_until_ms)) {
+                                    if (g_usb_canvas_ready && !compact_vol_on) {
                                         usb_draw_progress_region(now);
                                         if (g_usb_minimal && k15_lrc_find_idx_offset(g_lrc, g_lrc_count, ms, g_lcfg.lyrics_offset) != old_idx)
                                             usb_draw_lyrics_region(now);
@@ -2707,7 +2806,7 @@ int main(int argc, char **argv) {
                         int released_btn = g_usb_pressed_btn;
                         if (g_usb_pressed_btn) {
                             g_usb_pressed_btn = 0;
-                            if (g_usb_canvas_ready && !(g_vol_val >= 0 && now < g_vol_until_ms)) {
+                            if (g_usb_canvas_ready && !compact_vol_on) {
                                 usb_draw_buttons_region();
                                 fb_present_damaged(canvas);
                             }
@@ -2818,10 +2917,8 @@ int main(int argc, char **argv) {
                                     last_draw_ms = now;
                                     g_ui_dirty = 0;
                                 } else {
-                                    curve_mode ^= 1;
-                                    lights_load_cfg(&g_lcfg);
-                                    g_lcfg.fft_curve = curve_mode;
-                                    lights_save_cfg(&g_lcfg);
+                                    spec_cfg_op_t op = { .op = SPEC_MUT_FFT_CURVE, .val = curve_mode ^ 1 };
+                                    spec_apply_cfg_op(&op);
                                     g_ui_dirty = 1;
                                 }
                             } else if (ady >= 36 || adx >= 48) {
@@ -2863,32 +2960,53 @@ int main(int argc, char **argv) {
         if (spec_visible) {
             refresh_ui_colors(now);
 
-            // Stock FiiO volume screen handoff (vol_style == 0, default):
-            // Let FiiO's real page-0 "Current Volume" screen appear while the knob moves,
-            // then snap right back to our custom page the instant FiiO restores the top bar!
-            if (g_lcfg.vol_style == 0) {
-                if (g_vol_val >= 0 && now < g_vol_until_ms) {
-                    int has_tb = page0_has_topbar();
-                    if (!has_tb && !g_vol_panned_page0) {
-                        if (fb_pan(0) == 0) g_vol_panned_page0 = 1;
-                    } else if (has_tb && g_vol_panned_page0 && (now - g_vol_event_ms) >= 350) {
-                        g_vol_panned_page0 = 0;
-                        g_vol_until_ms = 0;
-                        fb_pan(1 + fb_cur);
-                        g_usb_canvas_ready = 0;
-                        g_ui_dirty = 1;
-                    }
-                } else if (g_vol_panned_page0) {
-                    g_vol_panned_page0 = 0;
-                    fb_pan(1 + fb_cur);
+            if (g_vol_pan_retry) {
+                if (fb_pan(1 + fb_cur) == 0) {
+                    g_vol_pan_retry = 0;
                     g_usb_canvas_ready = 0;
                     g_ui_dirty = 1;
                 }
+            }
+
+            // Stock FiiO volume screen handoff (vol_style == 0, default):
+            // Let FiiO's real page-0 "Current Volume" screen appear while the knob moves,
+            // then snap right back to our custom page once page 0 consistently shows the top bar!
+            if (g_lcfg.vol_style == 0) {
+                if (g_vol_val >= 0 && now < g_vol_until_ms) {
+                    int has_tb = page0_has_topbar();
+                    if (!has_tb) {
+                        g_vol_tb_ok_cnt = 0;
+                        if (!g_vol_panned_page0 && fb_pan(0) == 0) {
+                            g_vol_panned_page0 = 1;
+                            if (g_seek_dragging) { g_seek_dragging = 0; g_cancel_release = 1; }
+                            if (g_usb_pressed_btn) { g_usb_pressed_btn = 0; g_cancel_release = 1; }
+                        }
+                    } else if (g_vol_panned_page0 && (now - g_vol_event_ms) >= 350) {
+                        if (++g_vol_tb_ok_cnt >= 2) {
+                            if (fb_pan(1 + fb_cur) == 0) {
+                                g_vol_panned_page0 = 0;
+                                g_vol_tb_ok_cnt = 0;
+                                g_vol_until_ms = 0;
+                                g_usb_canvas_ready = 0;
+                                g_ui_dirty = 1;
+                            }
+                        }
+                    }
+                } else if (g_vol_panned_page0) {
+                    if (fb_pan(1 + fb_cur) == 0) {
+                        g_vol_panned_page0 = 0;
+                        g_vol_tb_ok_cnt = 0;
+                        g_usb_canvas_ready = 0;
+                        g_ui_dirty = 1;
+                    }
+                }
                 if (g_vol_panned_page0) continue;
             } else if (g_vol_panned_page0) {
-                g_vol_panned_page0 = 0;
-                fb_pan(1 + fb_cur);
-                g_ui_dirty = 1;
+                if (fb_pan(1 + fb_cur) == 0) {
+                    g_vol_panned_page0 = 0;
+                    g_vol_tb_ok_cnt = 0;
+                    g_ui_dirty = 1;
+                }
             }
 
             int vol_active = (g_lcfg.vol_style == 1 && g_vol_val >= 0 && now < g_vol_until_ms);

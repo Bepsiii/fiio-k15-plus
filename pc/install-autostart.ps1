@@ -5,10 +5,12 @@
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File .\pc\install-autostart.ps1 -K15Host 192.168.1.50
+#   powershell -ExecutionPolicy Bypass -File .\pc\install-autostart.ps1 -K15Host 192.168.1.50 -NoLyrics
 
 param(
     [Parameter(Mandatory = $true)]
-    [string]$K15Host
+    [string]$K15Host,
+    [switch]$NoLyrics
 )
 
 $ErrorActionPreference = "Stop"
@@ -67,11 +69,13 @@ $settings = New-ScheduledTaskSettingsSet `
 
 if (Test-Path $RustExe) {
     Copy-Item -Force $RustExe $StagedExe
-    $action = New-ScheduledTaskAction -Execute $StagedExe -Argument "--host $K15Host"
+    $RustArgs = "--host $K15Host"
+    if ($NoLyrics) { $RustArgs += " --no-lyrics" }
+    $action = New-ScheduledTaskAction -Execute $StagedExe -Argument $RustArgs
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
     Start-ScheduledTask -TaskName $TaskName
     Write-Host "Installed & started native Rust task: $TaskName"
-    Write-Host "Staged binary: $StagedExe --host $K15Host (zero console window, ~2.5 MB RAM)"
+    Write-Host "Staged binary: $StagedExe $RustArgs (zero console window, ~2.5 MB RAM)"
 } else {
     $VbsPath = Join-Path $AppDir "k15-pc-sync.vbs"
     $vbs = "CreateObject(""WScript.Shell"").Run ""powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "" & Chr(34) & ""$PsScript"" & Chr(34) & "" -K15Host $K15Host"", 0, False`r`n"
