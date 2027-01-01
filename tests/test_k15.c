@@ -308,6 +308,13 @@ static void test_web_proto(void) {
     CHECK(!k15_parse_int_range("-2001", -2000, 2000, &iv));
     CHECK(!k15_parse_int_range("50ms", -2000, 2000, &iv));
 
+    // Strict hex RGB parser
+    uint32_t hx = 0;
+    CHECK(k15_parse_hex_rgb("#61cfcc", &hx) && hx == 0x61CFCCu);
+    CHECK(k15_parse_hex_rgb("008CFF", &hx) && hx == 0x008CFFu);
+    CHECK(!k15_parse_hex_rgb("#12345", &hx));
+    CHECK(!k15_parse_hex_rgb("#12345g", &hx));
+
     // JSON escaping
     char jbuf[64];
     k15_json_escape(jbuf, sizeof(jbuf), "A\"B\\C\nD");

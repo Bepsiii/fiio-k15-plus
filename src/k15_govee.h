@@ -28,11 +28,16 @@ typedef struct {
     int knob_enable;
     int knob_mode;
     int govee_enable;
+    int govee_ui;       // 1 = show/use Govee LAN lights (default), 0 = completely hidden/disabled
     int fft_curve;
     int auto_usb;       // 0 = manual double-tap, 1 = auto-open USB Now Playing on playback
-    int ambient_bg;     // 0 = stock solid grey, 1 = subtle blurred artwork ambient backdrop
+    int ambient_bg;     // 0 = plain stock grey, 1 = default 22%, 5..45 = blurred backdrop % strength
     int simple_default; // 0 = full USB controls on open, 1 = start in Simple Lyrics view
     int lyrics_offset;  // -2000..+2000 ms timing fine-tune for synced lyrics
+    int vol_style;      // 0 = Stock FiiO volume screen, 1 = Compact HUD, 2 = Top Bar Only
+    int color_mode;     // 0 = Album Art colors, 1 = Custom static colors (custom_c1/c2)
+    uint32_t custom_c1; // Custom Primary RGB (0xRRGGBB)
+    uint32_t custom_c2; // Custom Accent RGB (0xRRGGBB)
     int web_enable;     // 1 = embedded LAN web configurator on :15444 (default), 0 = disabled
     int govee_count;
     govee_dev_t govee[MAX_GOVEE_DEVS];
@@ -43,6 +48,11 @@ static inline void lights_cfg_defaults(lights_cfg_t *cfg) {
     cfg->knob_enable = 1;
     cfg->knob_mode = KNOB_MODE_COMBINED;
     cfg->govee_enable = 1;
+    cfg->govee_ui = 1;
+    cfg->vol_style = 0;
+    cfg->color_mode = 0;
+    cfg->custom_c1 = 0x008CFFu;
+    cfg->custom_c2 = 0x61CFCCu;
     cfg->web_enable = 1;
 }
 

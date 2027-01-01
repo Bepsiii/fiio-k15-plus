@@ -1172,6 +1172,7 @@ int main(int argc, char **argv) {
 
     static k15_web_srv_t web_srv;
     k15_web_init(&web_srv, lcfg.web_enable);
+    int initial_custom_push = (lcfg.color_mode == 1) ? 1 : 0;
 
     spot_state_t st, prev_st, pushed_st;
     memset(&st, 0, sizeof(st));
@@ -1378,15 +1379,20 @@ int main(int argc, char **argv) {
                 lcfg_ino = sb.st_ino;
                 lights_cfg_t prev_lcfg = lcfg;
                 lights_load_cfg(&lcfg);
+                int color_changed = (lcfg.color_mode != prev_lcfg.color_mode ||
+                                     lcfg.custom_c1 != prev_lcfg.custom_c1 ||
+                                     lcfg.custom_c2 != prev_lcfg.custom_c2);
                 int knob_changed = (lcfg.knob_enable != prev_lcfg.knob_enable ||
-                                    lcfg.knob_mode != prev_lcfg.knob_mode);
-                int govee_changed = (lcfg.govee_enable != prev_lcfg.govee_enable ||
+                                    lcfg.knob_mode != prev_lcfg.knob_mode || color_changed);
+                int govee_changed = (lcfg.govee_ui != prev_lcfg.govee_ui ||
+                                     lcfg.govee_enable != prev_lcfg.govee_enable ||
                                      lcfg.knob_mode != prev_lcfg.knob_mode ||
+                                     color_changed ||
                                      lcfg.govee_count != prev_lcfg.govee_count ||
                                      memcmp(lcfg.govee, prev_lcfg.govee, sizeof(lcfg.govee)) != 0);
                 if (knob_changed) want_led_refresh = 1;
                 if (govee_changed) {
-                    if (!lcfg.govee_enable) cancel_govee_sync();
+                    if (!lcfg.govee_ui || !lcfg.govee_enable) cancel_govee_sync();
                     else want_govee_refresh = 1;
                 }
                 if (lcfg.web_enable != prev_lcfg.web_enable) {
@@ -1397,6 +1403,16 @@ int main(int argc, char **argv) {
 
         // 3c. Embedded zero-overhead HTTP configurator (TCP :15444)
         {
+            uint8_t cust_c1[3] = {
+                (uint8_t)((lcfg.custom_c1 >> 16) & 255u),
+                (uint8_t)((lcfg.custom_c1 >> 8) & 255u),
+                (uint8_t)(lcfg.custom_c1 & 255u)
+            };
+            uint8_t cust_c2[3] = {
+                (uint8_t)((lcfg.custom_c2 >> 16) & 255u),
+                (uint8_t)((lcfg.custom_c2 >> 8) & 255u),
+                (uint8_t)(lcfg.custom_c2 & 255u)
+            };
             k15_web_ctx_t wctx;
             memset(&wctx, 0, sizeof(wctx));
             wctx.input_mode = input_mode;
@@ -1421,7 +1437,8 @@ int main(int argc, char **argv) {
                 wctx.np_lyrics = 0;
             }
             const uint8_t *wc1 = stock_blue, *wc2 = stock_blue;
-            if (input_mode == 7 && active && g_spot_colors_valid) { wc1 = g_spot_c1; wc2 = g_spot_c2; }
+            if (lcfg.color_mode) { wc1 = cust_c1; wc2 = cust_c2; }
+            else if (input_mode == 7 && active && g_spot_colors_valid) { wc1 = g_spot_c1; wc2 = g_spot_c2; }
             else if (input_mode == 1 && pc_active && g_pc_colors_valid) { wc1 = g_pc_c1; wc2 = g_pc_c2; }
             memcpy(wctx.c1, wc1, 3);
             memcpy(wctx.c2, wc2, 3);
@@ -1623,19 +1640,36 @@ int main(int argc, char **argv) {
             }
         }
 
-        // 7. Apply album-art colors to K15 knob LEDs (smooth crossfade) & Govee LAN (ON-only)
+        // 7. Apply album-art (or custom static) colors to K15 knob LEDs & Govee LAN (ON-only)
         //    Supports BOTH Streaming (INPUT_MODE=7 -> Spotify) and USB DAC (INPUT_MODE=1 -> PC)
+        if (initial_custom_push) {
+            initial_custom_push = 0;
+            want_led_refresh = 1;
+            if (lcfg.govee_ui && lcfg.govee_enable) want_govee_refresh = 1;
+        }
         if (g_spot_colors_dirty) {
             g_spot_colors_dirty = 0;
-            if (input_mode == 7) { want_led_refresh = 1; want_govee_refresh = 1; }
+            if (!lcfg.color_mode && input_mode == 7) { want_led_refresh = 1; want_govee_refresh = 1; }
         }
         if (g_pc_colors_dirty) {
             g_pc_colors_dirty = 0;
-            if (input_mode == 1) { want_led_refresh = 1; want_govee_refresh = 1; }
+            if (!lcfg.color_mode && input_mode == 1) { want_led_refresh = 1; want_govee_refresh = 1; }
         }
 
+        uint8_t custom_c1_rgb[3] = {
+            (uint8_t)((lcfg.custom_c1 >> 16) & 255u),
+            (uint8_t)((lcfg.custom_c1 >> 8) & 255u),
+            (uint8_t)(lcfg.custom_c1 & 255u)
+        };
+        uint8_t custom_c2_rgb[3] = {
+            (uint8_t)((lcfg.custom_c2 >> 16) & 255u),
+            (uint8_t)((lcfg.custom_c2 >> 8) & 255u),
+            (uint8_t)(lcfg.custom_c2 & 255u)
+        };
         const uint8_t *act_c1 = NULL, *act_c2 = NULL;
-        if (input_mode == 7 && active && g_spot_colors_valid) {
+        if (lcfg.color_mode) {
+            act_c1 = custom_c1_rgb; act_c2 = custom_c2_rgb;
+        } else if (input_mode == 7 && active && g_spot_colors_valid) {
             act_c1 = g_spot_c1; act_c2 = g_spot_c2;
         } else if (input_mode == 1 && pc_active && g_pc_colors_valid) {
             act_c1 = g_pc_c1; act_c2 = g_pc_c2;
@@ -1658,7 +1692,7 @@ int main(int argc, char **argv) {
             }
         }
         if (want_govee_refresh) {
-            if (act_c1) {
+            if (act_c1 && lcfg.govee_ui && lcfg.govee_enable) {
                 lights_write_colors(act_c1, act_c2);
                 request_govee_sync(&lcfg, act_c1, act_c2);
             } else {

@@ -2,6 +2,12 @@
 
 [Home](README.md) · [User guide](docs/GUIDE.md) · [GitHub tags](https://github.com/Bepsiii/fiio-k15-plus/tags)
 
+## [v1.6.0](https://github.com/Bepsiii/fiio-k15-plus/compare/v1.5.0...v1.6.0)
+
+- Blended FiiO's live top status bar directly over the blurred ambient artwork backdrop (removing the grey top stripe) and added an adjustable backdrop intensity slider (`8%–45%`).
+- Restored FiiO's original `Current Volume` screen as the default (`vol_style=0`, instant page-0 handoff while adjusting volume), fixed Compact HUD bar scaling to read real `MAX_VOL` (`0–100`) from `sysconfig.db`, and added a `Top Bar Only` option.
+- Upgraded the Web Configurator with live K15 CPU % / RAM / Uptime gauges, an Album Art vs. Custom Static Color Studio (dual pickers, swap, 7 presets, live 6-LED knob preview), and a clean toggle to disable & hide Govee completely (`govee_ui=0`).
+
 ## [v1.5.0](https://github.com/Bepsiii/fiio-k15-plus/compare/v1.4.1...v1.5.0)
 
 - Added an ultra-lightweight embedded LAN web configurator at `http://<K15_IP>:15444` inside `k15-spotbridge` (zero extra daemons, 0% idle CPU, zero heap allocations, `X-K15: 1` CSRF protection, and `web_enable=0` opt-out).

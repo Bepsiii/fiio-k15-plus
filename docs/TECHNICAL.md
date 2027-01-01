@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [K15 notes](FINDINGS.md) · [Testing & dev notes](TESTING.md) · [User guide](GUIDE.md)
 
-Architecture and protocol reference for **K15+ v1.5.0** on FiiO K15 **v159**. Platform groundwork by [aundhe1m/fiio-k15-doom](https://github.com/aundhe1m/fiio-k15-doom) ([device.md](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/device.md)).
+Architecture and protocol reference for **K15+ v1.6.0** on FiiO K15 **v159**. Platform groundwork by [aundhe1m/fiio-k15-doom](https://github.com/aundhe1m/fiio-k15-doom) ([device.md](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/device.md)).
 
 ## Runtime overview
 
@@ -182,11 +182,11 @@ Touch actions go from `k15-spec` to `k15-spotbridge` via `/tmp/k15-pc-ctl.sock` 
 
 [`k15_web.h`](../src/k15_web.h) · [`k15_web_proto.h`](../src/k15_web_proto.h)
 
-Runs directly inside `k15-spotbridge`'s `poll()` loop with 4 fixed short-lived client slots (`Connection: close`, 3 s idle timeout, zero heap allocations). `GET /` serves a self-contained ~11 KB dark HTML/CSS/JS UI directly from `.rodata` with no external dependencies.
+Runs directly inside `k15-spotbridge`'s `poll()` loop with 4 fixed short-lived client slots (`Connection: close`, 3 s idle timeout, zero heap allocations). `GET /` serves a self-contained ~19 KB dark HTML/CSS/JS UI directly from `.rodata` with no external dependencies.
 
-- `GET /` — Web configurator UI
-- `GET /api/status` — Live input, Now Playing info, colors, `MemAvailable`, settings, and Govee devices (JSON)
-- `POST /api/config` — Updates validated `lights.conf` fields (`knob_enable`, `knob_mode`, `govee_enable`, `fft_curve`, `auto_usb`, `ambient_bg`, `simple_default`, `lyrics_offset`)
+- `GET /` — Web configurator UI (live K15 CPU/RAM/uptime gauges, Color Studio with 6-LED knob preview + presets, Display/Volume/Govee settings)
+- `GET /api/status` — Live input, CPU %, RAM used/total, uptime, Now Playing info, colors, settings, and Govee devices (JSON)
+- `POST /api/config` — Updates validated `lights.conf` fields (`knob_enable`, `knob_mode`, `govee_enable`, `govee_ui`, `fft_curve`, `auto_usb`, `ambient_bg`, `simple_default`, `lyrics_offset`, `vol_style`, `color_mode`, `custom_c1`, `custom_c2`)
 - `POST /api/govee` — Updates one Govee slot (`enabled`, `role`, sanitized `alias`, or `action=delete`) with device-ID conflict checking
 - `POST /api/scan` — Spawns a short-lived non-blocking forked Govee scan / status worker over a pipe
 - `POST /api/ctl` — Sends validated `p`, `n`, or `b` transport commands

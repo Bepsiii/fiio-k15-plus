@@ -1,6 +1,6 @@
 # K15+ for the FiiO K15
 
-[![K15+ CI](https://github.com/Bepsiii/fiio-k15-plus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Bepsiii/fiio-k15-plus/actions/workflows/ci.yml) · [v1.5.0](CHANGELOG.md) · Tested on stock firmware **v159**
+[![K15+ CI](https://github.com/Bepsiii/fiio-k15-plus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Bepsiii/fiio-k15-plus/actions/workflows/ci.yml) · [v1.6.0](CHANGELOG.md) · Tested on stock firmware **v159**
 
 An unofficial companion mod for the **FiiO K15** that adds standalone Spotify Connect, a 50 fps stereo FFT visualiser, album-art ambient lighting (knob LEDs + Govee LAN), a lightweight on-device web configurator, and a Windows USB DAC companion with synced lyrics — all running in userspace without flashing firmware or modifying FiiO's system files.
 
@@ -28,7 +28,7 @@ An unofficial companion mod for the **FiiO K15** that adds standalone Spotify Co
 
 - **Spectrum visualiser:** Tap to switch between 32 L/R split bars and overlaid stereo curves (saved automatically). Uses FiiO's built-in font, live status bar, all 7 light/dark themes, and a volume HUD that stays out of the way of lyrics and lighting controls.
 - **Lighting:** Knob modes for **Gradient**, **Split**, or **Solid**, plus up to 8 Govee LAN lights with per-light color roles (**Auto**, **Primary**, **Accent**, **Blend**). Strictly checks live power first so lights that are switched off stay off.
-- **Built-in Web Configurator (`http://YOUR_K15_IP:15444`):** Embedded directly inside `k15-spotbridge` (zero extra daemons, ~0% idle CPU, ~416 KB total bridge RAM). Lets you toggle `auto_usb`, `ambient_bg`, default Simple Lyrics mode, lyric timing offset, knob LEDs, and rename/assign/scan/forget Govee lights right from your phone or PC browser.
+- **Built-in Web Configurator (`http://YOUR_K15_IP:15444`):** Embedded directly inside `k15-spotbridge` (zero extra daemons, ~0% idle CPU, ~420 KB total bridge RAM). Shows live K15 CPU/RAM/uptime, Now Playing + transport controls, volume display style (`Stock FiiO` / `Compact` / `Top Bar`), blurred backdrop intensity, custom static lighting Color Studio with live 6-LED knob preview + presets, and full Govee LAN management (or one click to hide/disable Govee completely).
 - **Windows companion:** Tiny native Rust app (~1.2 MB, no console window) that can auto-start silently at login, target your K15 audio output (`--device k15`), or prefer a specific player (`--app spotify`).
 - **Easy to revert:** Runs entirely from `/usr/data/spotify/` and `/tmp`. Rebooting the K15 stops it cleanly, and `uninstall` wipes it back to stock.
 
@@ -126,7 +126,7 @@ bash deploy.sh status
 | [Technical reference](docs/TECHNICAL.md) | ABI, clock patch, stock queues, framebuffer layout, audio/FFT, LAN protocol, lighting |
 | [Testing & dev notes](docs/TESTING.md) | Source map, local C/Rust test commands, CI coverage, and hardware test checklist |
 | [Security & privacy](SECURITY.md) | Local network exposure, LRCLIB lyric lookups, storage locations, and full cleanup |
-| [Changelog](CHANGELOG.md) | Release history from v1.0.0 to v1.5.0 |
+| [Changelog](CHANGELOG.md) | Release history from v1.0.0 to v1.6.0 |
 
 ## Known quirks & limitations
 

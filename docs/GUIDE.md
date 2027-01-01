@@ -44,7 +44,7 @@ After building, `out/` should contain `librespot`, `k15-spotbridge`, `k15-spec`,
 | **Lights** | Tap the back arrow | Goes back to whichever screen opened it |
 | **Any K15+ screen** | Press **Menu** or swipe away from the seek bar | Closes back to the stock FiiO screen |
 | **FiiO IR remote** | Prev / Play-Pause / Next | Controls Spotify in Streaming mode, or Windows media in USB mode |
-| **Volume knob / remote** | Turn volume | Shows the live volume HUD for ~1.8 s (positioned so lyrics and Lights controls stay readable) |
+| **Volume knob / remote** | Turn volume | Shows FiiO's original `Current Volume` screen by default (switchable to Compact HUD or Top Bar Only in the Web Configurator) |
 
 Seeking is locked to the track you started dragging on — if the song changes mid-drag, the stale seek is ignored. Live streams or apps that don't expose a timeline won't be seekable.
 
@@ -118,24 +118,33 @@ All settings are stored in `/usr/data/spotify/lights.conf` (hot-reloaded automat
 knob_enable=1
 knob_mode=0
 govee_enable=1
+govee_ui=1
 fft_curve=0
 auto_usb=0
 ambient_bg=0
 simple_default=0
 lyrics_offset=0
+vol_style=0
+color_mode=0
+custom_c1=008cff
+custom_c2=61cfcc
 web_enable=1
 ```
 
 | Key | Values |
 |---|---|
-| `knob_enable` | `0` = off, `1` = match album art |
+| `knob_enable` | `0` = off, `1` = enabled |
 | `knob_mode` | `0` = Gradient, `1` = Split, `2` = Solid |
 | `govee_enable` | `0` = off, `1` = sync selected Govee lights |
+| `govee_ui` | `1` = show Govee controls (default), `0` = completely disable & hide Govee |
 | `fft_curve` | `0` = split bars, `1` = stereo curves |
 | `auto_usb` | `0` = manual open, `1` = auto-open USB Now Playing when a track starts playing |
-| `ambient_bg` | `0` = plain stock background, `1` = soft blurred album-art backdrop |
+| `ambient_bg` | `0` = plain stock background, `5–45` = soft blurred artwork backdrop strength (%) |
 | `simple_default` | `0` = full controls on USB open, `1` = open straight into Simple Lyrics view |
 | `lyrics_offset` | `-2000` to `+2000` ms fine-tune added to lyric cue timing |
+| `vol_style` | `0` = Stock FiiO volume screen (default), `1` = Compact HUD, `2` = Top Bar Only |
+| `color_mode` | `0` = follow Album Art, `1` = lock to Custom Static Colors (`custom_c1` / `custom_c2`) |
+| `custom_c1`, `custom_c2` | 6-digit hex RGB colors for Custom Color mode |
 | `web_enable` | `1` = listen on TCP `15444` (default), `0` = disable the web configurator completely |
 
 When `auto_usb=1` is on, manually closing USB Now Playing keeps it closed through track skips, pauses, or quick reconnects; it only re-arms after playback stops for at least 1.5 seconds (or after an input switch).

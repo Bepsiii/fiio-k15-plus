@@ -53,15 +53,34 @@ static inline int lights_load_cfg(lights_cfg_t *cfg) {
             int m = atoi(v);
             cfg->knob_mode = (m >= 0 && m <= 2) ? m : KNOB_MODE_COMBINED;
         } else if (strcmp(k, "govee_enable") == 0) cfg->govee_enable = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "govee_ui") == 0) cfg->govee_ui = atoi(v) ? 1 : 0;
         else if (strcmp(k, "fft_curve") == 0) cfg->fft_curve = atoi(v) ? 1 : 0;
         else if (strcmp(k, "auto_usb") == 0) cfg->auto_usb = atoi(v) ? 1 : 0;
-        else if (strcmp(k, "ambient_bg") == 0) cfg->ambient_bg = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "ambient_bg") == 0) {
+            int a = atoi(v);
+            if (a <= 0) cfg->ambient_bg = 0;
+            else if (a == 1) cfg->ambient_bg = 22;
+            else cfg->ambient_bg = (a < 5) ? 5 : (a > 45 ? 45 : a);
+        }
         else if (strcmp(k, "simple_default") == 0) cfg->simple_default = atoi(v) ? 1 : 0;
         else if (strcmp(k, "lyrics_offset") == 0) {
             int o = atoi(v);
             if (o < -2000) o = -2000;
             if (o > 2000) o = 2000;
             cfg->lyrics_offset = o;
+        }
+        else if (strcmp(k, "vol_style") == 0) {
+            int vs = atoi(v);
+            cfg->vol_style = (vs >= 0 && vs <= 2) ? vs : 0;
+        }
+        else if (strcmp(k, "color_mode") == 0) cfg->color_mode = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "custom_c1") == 0) {
+            unsigned long c = strtoul(v[0] == '#' ? v + 1 : v, NULL, 16);
+            cfg->custom_c1 = (uint32_t)(c & 0xFFFFFFu);
+        }
+        else if (strcmp(k, "custom_c2") == 0) {
+            unsigned long c = strtoul(v[0] == '#' ? v + 1 : v, NULL, 16);
+            cfg->custom_c2 = (uint32_t)(c & 0xFFFFFFu);
         }
         else if (strcmp(k, "web_enable") == 0) cfg->web_enable = atoi(v) ? 1 : 0;
         else if (strcmp(k, "govee") == 0 && cfg->govee_count < MAX_GOVEE_DEVS) {
@@ -102,12 +121,17 @@ static inline int lights_save_cfg(const lights_cfg_t *cfg) {
     if (!f) return -1;
     fprintf(f, "knob_enable=%d\n", cfg->knob_enable ? 1 : 0);
     fprintf(f, "knob_mode=%d\n", cfg->knob_mode);
-    fprintf(f, "govee_enable=%d\n", cfg->govee_enable ? 1 : 0);
+    fprintf(f, "govee_enable=%d\n", (cfg->govee_ui && cfg->govee_enable) ? 1 : 0);
+    fprintf(f, "govee_ui=%d\n", cfg->govee_ui ? 1 : 0);
     fprintf(f, "fft_curve=%d\n", cfg->fft_curve ? 1 : 0);
     fprintf(f, "auto_usb=%d\n", cfg->auto_usb ? 1 : 0);
-    fprintf(f, "ambient_bg=%d\n", cfg->ambient_bg ? 1 : 0);
+    fprintf(f, "ambient_bg=%d\n", cfg->ambient_bg);
     fprintf(f, "simple_default=%d\n", cfg->simple_default ? 1 : 0);
     fprintf(f, "lyrics_offset=%d\n", cfg->lyrics_offset);
+    fprintf(f, "vol_style=%d\n", (cfg->vol_style >= 0 && cfg->vol_style <= 2) ? cfg->vol_style : 0);
+    fprintf(f, "color_mode=%d\n", cfg->color_mode ? 1 : 0);
+    fprintf(f, "custom_c1=%06x\n", (unsigned)(cfg->custom_c1 & 0xFFFFFFu));
+    fprintf(f, "custom_c2=%06x\n", (unsigned)(cfg->custom_c2 & 0xFFFFFFu));
     fprintf(f, "web_enable=%d\n", cfg->web_enable ? 1 : 0);
     for (int i = 0; i < cfg->govee_count && i < MAX_GOVEE_DEVS; i++) {
         const govee_dev_t *g = &cfg->govee[i];

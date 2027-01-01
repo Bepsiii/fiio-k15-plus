@@ -194,6 +194,21 @@ static inline int k15_parse_int_range(const char *s, int min_v, int max_v, int *
     return 1;
 }
 
+// Parse a strict 6-digit hex RGB string ("#61cfcc" or "61cfcc") into 0xRRGGBB.
+static inline int k15_parse_hex_rgb(const char *s, uint32_t *out) {
+    if (!s || !out) return 0;
+    if (*s == '#') s++;
+    if (strlen(s) != 6) return 0;
+    uint32_t v = 0;
+    for (int i = 0; i < 6; i++) {
+        int d = k15_hex_val(s[i]);
+        if (d < 0) return 0;
+        v = (v << 4) | (uint32_t)d;
+    }
+    *out = v;
+    return 1;
+}
+
 // Sanitize a user-supplied Govee friendly alias for safe storage in pipe-delimited lights.conf.
 static inline void k15_sanitize_alias(char *dst, size_t dst_sz, const char *src) {
     if (!dst || dst_sz == 0) return;
