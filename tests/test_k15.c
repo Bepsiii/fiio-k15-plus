@@ -11,6 +11,7 @@
 #include "k15_common.h"
 #include "k15_fb.h"
 #include "k15_govee.h"
+#include "k15_web_proto.h"
 #ifndef _WIN32
 #include "k15_fft.h"
 #include "k15_lights.h"
@@ -260,6 +261,74 @@ static void test_framebuffer(void) {
     }
 }
 
+static void test_web_proto(void) {
+    k15_http_req_t req;
+    const char *get_req = "GET /api/status?ts=42 HTTP/1.1\r\nHost: 192.0.2.10:15444\r\n\r\n";
+    CHECK(k15_http_parse(get_req, strlen(get_req), &req) == 1);
+    CHECK(!req.is_post && strcmp(req.path, "/api/status") == 0 && req.content_len == 0);
+
+    // Partial request waits cleanly
+    CHECK(k15_http_parse(get_req, 15, &req) == 0);
+
+    // Path traversal & unsupported method rejected
+    const char *trav = "GET /../etc/passwd HTTP/1.1\r\nHost: x\r\n\r\n";
+    CHECK(k15_http_parse(trav, strlen(trav), &req) == -400);
+    const char *del = "DELETE /api/config HTTP/1.1\r\nHost: x\r\n\r\n";
+    CHECK(k15_http_parse(del, strlen(del), &req) == -405);
+
+    // POST without X-K15: 1 rejected (CSRF protection)
+    const char *no_csrf = "POST /api/config HTTP/1.1\r\nContent-Length: 10\r\n\r\nauto_usb=1";
+    CHECK(k15_http_parse(no_csrf, strlen(no_csrf), &req) == -403);
+
+    // Valid POST with X-K15: 1 + partial body handling
+    const char *post_ok =
+        "POST /api/govee HTTP/1.1\r\nx-k15: 1\r\nContent-Length: 43\r\n\r\n"
+        "idx=0&role=3&alias=Desk+Strip+%26+Wall%7CNo";
+    CHECK(k15_http_parse(post_ok, strlen(post_ok) - 5, &req) == 0);
+    CHECK(k15_http_parse(post_ok, strlen(post_ok), &req) == 1);
+    CHECK(req.is_post && strcmp(req.path, "/api/govee") == 0 && req.content_len == 43);
+
+    char val[64];
+    CHECK(k15_form_get(req.body, req.content_len, "role", val, sizeof(val)) && strcmp(val, "3") == 0);
+    CHECK(k15_form_get(req.body, req.content_len, "alias", val, sizeof(val)));
+    CHECK(strcmp(val, "Desk Strip & Wall|No") == 0);
+
+    char clean[24];
+    k15_sanitize_alias(clean, sizeof(clean), "  Desk Strip | \n\tWall  ");
+    CHECK(strcmp(clean, "Desk Strip  Wall") == 0);
+
+    // Oversize Content-Length rejected
+    const char *big = "POST /api/config HTTP/1.1\r\nX-K15: 1\r\nContent-Length: 9999\r\n\r\n";
+    CHECK(k15_http_parse(big, strlen(big), &req) == -413);
+
+    // Strict int range parser
+    int iv = 0;
+    CHECK(k15_parse_int_range("-2000", -2000, 2000, &iv) && iv == -2000);
+    CHECK(k15_parse_int_range("2000", -2000, 2000, &iv) && iv == 2000);
+    CHECK(!k15_parse_int_range("-2001", -2000, 2000, &iv));
+    CHECK(!k15_parse_int_range("50ms", -2000, 2000, &iv));
+
+    // JSON escaping
+    char jbuf[64];
+    k15_json_escape(jbuf, sizeof(jbuf), "A\"B\\C\nD");
+    CHECK(strcmp(jbuf, "A\\\"B\\\\C\\nD") == 0);
+
+    // Lyrics signed offset
+    k15_lrc_line_t lrc[2] = { { 10000u, "A" }, { 15000u, "B" } };
+    CHECK(k15_lrc_find_idx_offset(lrc, 2, 10000u, -500) == -1);
+    CHECK(k15_lrc_find_idx_offset(lrc, 2, 9400u, 500) == 0);
+
+    // Govee removal shifts cleanly
+    lights_cfg_t cfg;
+    lights_cfg_defaults(&cfg);
+    cfg.govee_count = 2;
+    strcpy(cfg.govee[0].id, "ID-A");
+    strcpy(cfg.govee[1].id, "ID-B");
+    CHECK(govee_remove_idx(&cfg, 0));
+    CHECK(cfg.govee_count == 1 && strcmp(cfg.govee[0].id, "ID-B") == 0);
+    CHECK(!govee_remove_idx(&cfg, 1));
+}
+
 int main(void) {
     test_framebuffer();
     test_s24le();
@@ -272,6 +341,7 @@ int main(void) {
     test_real_govee_id_matching();
     test_lamp_policy();
     test_usb_policy();
+    test_web_proto();
     printf("All K15+ C regression tests passed (testing real production headers)!\n");
     return 0;
 }

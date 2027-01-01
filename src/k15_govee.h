@@ -29,8 +29,11 @@ typedef struct {
     int knob_mode;
     int govee_enable;
     int fft_curve;
-    int auto_usb;      // 0 = manual double-tap, 1 = auto-open USB Now Playing on playback
-    int ambient_bg;    // 0 = stock solid grey, 1 = subtle blurred artwork ambient backdrop
+    int auto_usb;       // 0 = manual double-tap, 1 = auto-open USB Now Playing on playback
+    int ambient_bg;     // 0 = stock solid grey, 1 = subtle blurred artwork ambient backdrop
+    int simple_default; // 0 = full USB controls on open, 1 = start in Simple Lyrics view
+    int lyrics_offset;  // -2000..+2000 ms timing fine-tune for synced lyrics
+    int web_enable;     // 1 = embedded LAN web configurator on :15444 (default), 0 = disabled
     int govee_count;
     govee_dev_t govee[MAX_GOVEE_DEVS];
 } lights_cfg_t;
@@ -40,6 +43,7 @@ static inline void lights_cfg_defaults(lights_cfg_t *cfg) {
     cfg->knob_enable = 1;
     cfg->knob_mode = KNOB_MODE_COMBINED;
     cfg->govee_enable = 1;
+    cfg->web_enable = 1;
 }
 
 // Strict shared matcher: never merge two distinct non-empty hardware IDs even if they reuse a DHCP IP
@@ -184,5 +188,15 @@ static inline int govee_send_allowed(const lights_cfg_t *cfg, const govee_dev_t 
     const govee_dev_t *g = &cfg->govee[i];
     return g->enabled && !strcmp(g->id, queried->id) && !strcmp(g->ip, queried->ip) &&
            g->role == queried->role;
+}
+
+static inline int govee_remove_idx(lights_cfg_t *cfg, int idx) {
+    if (!cfg || idx < 0 || idx >= cfg->govee_count) return 0;
+    for (int i = idx; i + 1 < cfg->govee_count; i++) {
+        cfg->govee[i] = cfg->govee[i + 1];
+    }
+    cfg->govee_count--;
+    memset(&cfg->govee[cfg->govee_count], 0, sizeof(govee_dev_t));
+    return 1;
 }
 #endif

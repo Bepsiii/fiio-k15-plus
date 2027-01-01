@@ -13,6 +13,7 @@
 | [`src/k15-spec.c`](../src/k15-spec.c), [`src/k15_fb.h`](../src/k15_fb.h) | Framebuffer UI (FFT, USB Now Playing, Simple lyrics, Lights), touch, dirty rects |
 | [`src/k15_common.h`](../src/k15_common.h) | Shared parsers, UTF-8, `S24_3LE`, touch hitboxes, lyric lookup, `auto_usb` state |
 | [`src/k15_lights.h`](../src/k15_lights.h), [`src/k15_govee.h`](../src/k15_govee.h) | Config load/save, WS2812 driver, Govee LAN discovery, ID matching, ON-only sync |
+| [`src/k15_web.h`](../src/k15_web.h), [`src/k15_web_proto.h`](../src/k15_web_proto.h) | Embedded non-blocking HTTP configurator (:15444), CSRF/form/JSON helpers |
 | [`pc/k15-pc-sync/src/main.rs`](../pc/k15-pc-sync/src/main.rs) | Windows SMTC, cover crop/resize, LRCLIB lyrics, WASAPI loopback FFT, TCP/UDP |
 | [`tests/test_k15.c`](../tests/test_k15.c), [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | C regression tests, Rust tests, MIPS cross-compile & ELF ABI checks |
 
@@ -37,7 +38,7 @@ mkdir -p out
 zig cc -O2 -Wall -Wextra -Isrc -o out/test_k15 tests/test_k15.c -lm && ./out/test_k15
 ```
 
-This tests the real production headers directly: `S24_3LE` decoding, PC command validation, UTF-8 truncation, Govee ID/DHCP reconciliation and dispatch policy, synced lyric lookup, touch hitboxes, `auto_usb` transitions, framebuffer dirty-rect rotation + failed-pan recovery (verifying page 0 is never touched), and POSIX seqlock FFT SHM on Linux.
+This tests the real production headers directly: `S24_3LE` decoding, PC command validation, UTF-8 truncation, Govee ID/DHCP reconciliation and dispatch policy, synced lyric lookup (with signed offset), touch hitboxes, `auto_usb` transitions, HTTP/CSRF/form/JSON/alias parsing (`k15_web_proto.h`), framebuffer dirty-rect rotation + failed-pan recovery (verifying page 0 is never touched), and POSIX seqlock FFT SHM on Linux.
 
 ### Rust companion tests & release build
 

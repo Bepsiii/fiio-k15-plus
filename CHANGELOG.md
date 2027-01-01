@@ -2,6 +2,12 @@
 
 [Home](README.md) · [User guide](docs/GUIDE.md) · [GitHub tags](https://github.com/Bepsiii/fiio-k15-plus/tags)
 
+## [v1.5.0](https://github.com/Bepsiii/fiio-k15-plus/compare/v1.4.1...v1.5.0)
+
+- Added an ultra-lightweight embedded LAN web configurator at `http://<K15_IP>:15444` inside `k15-spotbridge` (zero extra daemons, 0% idle CPU, zero heap allocations, `X-K15: 1` CSRF protection, and `web_enable=0` opt-out).
+- Manage display toggles, knob lighting, Govee LAN scanning, live status, color roles, friendly aliases, and forgetting stale lamps right from a phone or PC browser, plus live Now Playing + quick transport controls.
+- Added `simple_default` (open USB straight into Simple Lyrics view) and `lyrics_offset` (`-2000..+2000 ms` timing fine-tune) in `lights.conf` and `k15-spec`.
+
 ## [v1.4.1](https://github.com/Bepsiii/fiio-k15-plus/compare/v1.4.0...v1.4.1)
 
 - Polished typography, contrast, and spacing across USB Now Playing, Simple mode, FFT, and Lights; compact volume HUDs stay out of the way of lyrics and lighting controls.

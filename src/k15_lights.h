@@ -56,6 +56,14 @@ static inline int lights_load_cfg(lights_cfg_t *cfg) {
         else if (strcmp(k, "fft_curve") == 0) cfg->fft_curve = atoi(v) ? 1 : 0;
         else if (strcmp(k, "auto_usb") == 0) cfg->auto_usb = atoi(v) ? 1 : 0;
         else if (strcmp(k, "ambient_bg") == 0) cfg->ambient_bg = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "simple_default") == 0) cfg->simple_default = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "lyrics_offset") == 0) {
+            int o = atoi(v);
+            if (o < -2000) o = -2000;
+            if (o > 2000) o = 2000;
+            cfg->lyrics_offset = o;
+        }
+        else if (strcmp(k, "web_enable") == 0) cfg->web_enable = atoi(v) ? 1 : 0;
         else if (strcmp(k, "govee") == 0 && cfg->govee_count < MAX_GOVEE_DEVS) {
             // Backwards-compatible format: ip|sku|enabled[|device_id[|role[|alias]]]
             char *f[6] = { v, NULL, NULL, NULL, NULL, NULL };
@@ -98,6 +106,9 @@ static inline int lights_save_cfg(const lights_cfg_t *cfg) {
     fprintf(f, "fft_curve=%d\n", cfg->fft_curve ? 1 : 0);
     fprintf(f, "auto_usb=%d\n", cfg->auto_usb ? 1 : 0);
     fprintf(f, "ambient_bg=%d\n", cfg->ambient_bg ? 1 : 0);
+    fprintf(f, "simple_default=%d\n", cfg->simple_default ? 1 : 0);
+    fprintf(f, "lyrics_offset=%d\n", cfg->lyrics_offset);
+    fprintf(f, "web_enable=%d\n", cfg->web_enable ? 1 : 0);
     for (int i = 0; i < cfg->govee_count && i < MAX_GOVEE_DEVS; i++) {
         const govee_dev_t *g = &cfg->govee[i];
         if (g->alias[0] || g->role != GOVEE_ROLE_AUTO) {

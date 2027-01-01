@@ -1841,7 +1841,7 @@ static void usb_draw_lyrics_region(uint64_t now) {
     }
 
     uint32_t pos_ms = usb_current_pos_ms(now);
-    int idx = k15_lrc_find_idx(g_lrc, g_lrc_count, pos_ms);
+    int idx = k15_lrc_find_idx_offset(g_lrc, g_lrc_count, pos_ms, g_lcfg.lyrics_offset);
 
     // Keep the active line prominent, reducing size only if the second line would clip.
     if (idx >= 0 && g_lrc[idx].text[0] != '\0') {
@@ -2603,11 +2603,11 @@ int main(int argc, char **argv) {
                                 if (ms > g_pc.duration_ms) ms = g_pc.duration_ms;
                                 if (ms != g_seek_drag_ms) {
                                     int old_idx = g_usb_minimal
-                                        ? k15_lrc_find_idx(g_lrc, g_lrc_count, g_seek_drag_ms) : -1;
+                                        ? k15_lrc_find_idx_offset(g_lrc, g_lrc_count, g_seek_drag_ms, g_lcfg.lyrics_offset) : -1;
                                     g_seek_drag_ms = ms;
                                     if (g_usb_canvas_ready && !(g_vol_val >= 0 && now < g_vol_until_ms)) {
                                         usb_draw_progress_region(now);
-                                        if (g_usb_minimal && k15_lrc_find_idx(g_lrc, g_lrc_count, ms) != old_idx)
+                                        if (g_usb_minimal && k15_lrc_find_idx_offset(g_lrc, g_lrc_count, ms, g_lcfg.lyrics_offset) != old_idx)
                                             usb_draw_lyrics_region(now);
                                         fb_present_damaged(canvas);
                                     } else {
@@ -2688,6 +2688,7 @@ int main(int argc, char **argv) {
                                     lights_mode = 0;
                                     if (open_usb) {
                                         usb_mode = 1;
+                                        g_usb_minimal = g_lcfg.simple_default ? 1 : 0;
                                         set_spec_flag(0);
                                         last_pc_read_ms = 0;
                                         read_pc_state(now, 1);
@@ -2763,6 +2764,7 @@ int main(int argc, char **argv) {
                 spec_visible = 1;
                 lights_mode = 0;
                 usb_mode = 1;
+                g_usb_minimal = g_lcfg.simple_default ? 1 : 0;
                 set_spec_flag(0);
                 lights_read_colors(g_ui_c1, g_ui_c2);
                 render_usb_now_playing(now);
@@ -2813,7 +2815,7 @@ int main(int argc, char **argv) {
                 uint32_t pos_ms = usb_current_pos_ms(now);
                 uint32_t prog_key = g_seek_dragging ? (pos_ms / 100u) : (pos_ms / 1000u);
                 int lrc_idx = (g_usb_minimal && g_lrc_count > 0)
-                            ? k15_lrc_find_idx(g_lrc, g_lrc_count, pos_ms)
+                            ? k15_lrc_find_idx_offset(g_lrc, g_lrc_count, pos_ms, g_lcfg.lyrics_offset)
                             : -2;
 
                 // Static metadata hash (excludes marquee offset, second tick & lyric line index)
@@ -2829,6 +2831,7 @@ int main(int argc, char **argv) {
                 sh = fnv_bytes(sh, &g_usb_sub_mode, sizeof(g_usb_sub_mode));
                 sh = fnv_bytes(sh, &g_usb_minimal, sizeof(g_usb_minimal));
                 sh = fnv_bytes(sh, &g_lcfg.ambient_bg, sizeof(g_lcfg.ambient_bg));
+                sh = fnv_bytes(sh, &g_lcfg.lyrics_offset, sizeof(g_lcfg.lyrics_offset));
                 sh = fnv_bytes(sh, &g_pc.duration_ms, sizeof(g_pc.duration_ms));
                 sh = fnv_bytes(sh, &g_usb_art_ok, sizeof(g_usb_art_ok));
                 sh = fnv_bytes(sh, &g_usb_art_ino, sizeof(g_usb_art_ino));

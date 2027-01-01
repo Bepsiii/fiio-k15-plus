@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [K15 notes](FINDINGS.md) · [Testing & dev notes](TESTING.md) · [User guide](GUIDE.md)
 
-Architecture and protocol reference for **K15+ v1.4.1** on FiiO K15 **v159**. Platform groundwork by [aundhe1m/fiio-k15-doom](https://github.com/aundhe1m/fiio-k15-doom) ([device.md](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/device.md)).
+Architecture and protocol reference for **K15+ v1.5.0** on FiiO K15 **v159**. Platform groundwork by [aundhe1m/fiio-k15-doom](https://github.com/aundhe1m/fiio-k15-doom) ([device.md](https://github.com/aundhe1m/fiio-k15-doom/blob/main/docs/technical/device.md)).
 
 ## Runtime overview
 
@@ -177,6 +177,21 @@ Touch actions go from `k15-spec` to `k15-spotbridge` via `/tmp/k15-pc-ctl.sock` 
 - **Palette extraction:** 24-bin hue analysis over the decoded 240×240 cover extracts vibrant Primary and Accent colors, scaled by FiiO's `RGB_LEVEL` and crossfaded over ~500 ms.
 - **Knob WS2812 driver:** Writes indices `0..5` to `/dev/ws2812_pwm` via `ioctl 0x8004ef03` (`{index, count=1, r, g, b, pad}`), then latches `/sys/devices/platform/ahb2/134c0000.pwm/` (`config="1 2 2"`, `enable="1"`, 5 ms, `enable="0"`).
 - **Govee LAN:** Multicast discovery (`239.255.255.250:4001`, replies on UDP `4002`) runs in a short-lived background child process and reconciles lights by stable hardware ID. Color updates run under a file lock + generation counter, query live `devStatus` on UDP `4003`, re-check config, and only send `colorwc` when `onOff == 1`.
+
+## Embedded Web Configurator (TCP 15444)
+
+[`k15_web.h`](../src/k15_web.h) · [`k15_web_proto.h`](../src/k15_web_proto.h)
+
+Runs directly inside `k15-spotbridge`'s `poll()` loop with 4 fixed short-lived client slots (`Connection: close`, 3 s idle timeout, zero heap allocations). `GET /` serves a self-contained ~11 KB dark HTML/CSS/JS UI directly from `.rodata` with no external dependencies.
+
+- `GET /` — Web configurator UI
+- `GET /api/status` — Live input, Now Playing info, colors, `MemAvailable`, settings, and Govee devices (JSON)
+- `POST /api/config` — Updates validated `lights.conf` fields (`knob_enable`, `knob_mode`, `govee_enable`, `fft_curve`, `auto_usb`, `ambient_bg`, `simple_default`, `lyrics_offset`)
+- `POST /api/govee` — Updates one Govee slot (`enabled`, `role`, sanitized `alias`, or `action=delete`) with device-ID conflict checking
+- `POST /api/scan` — Spawns a short-lived non-blocking forked Govee scan / status worker over a pipe
+- `POST /api/ctl` — Sends validated `p`, `n`, or `b` transport commands
+
+All `POST` endpoints require `X-K15: 1` (blocks cross-site browser CSRF) and strict `Content-Length <= 1024` form-urlencoded bodies. Setting `web_enable=0` in `lights.conf` closes the listening socket completely.
 
 ## Supervision & flash/RAM care
 

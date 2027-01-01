@@ -1,6 +1,6 @@
 # User Guide
 
-[Home](../README.md) · [Screenshots](../README.md#screenshots) · [Windows companion](#windows-companion) · [Lights](#lights) · [Settings](#settings) · [Maintenance](#maintenance-and-removal)
+[Home](../README.md) · [Screenshots](../README.md#screenshots) · [Windows companion](#windows-companion) · [Lights](#lights) · [Settings](#settings--web-configurator) · [Maintenance](#maintenance-and-removal)
 
 ## Two ways to use K15+
 
@@ -108,9 +108,11 @@ On track change, the Rust companion looks up synced lyrics from LRCLIB (exact ma
 
 Before sending any color, the bridge checks each light's live power state — lights that are OFF or don't reply are skipped, and K15+ never sends a power-on command. If your router reassigns an IP, just hit **Scan** again: K15+ matches lights by hardware ID so your selections, roles, and aliases stay attached to the right lamp (old stale IPs show `-` until rediscovered).
 
-## Settings
+## Settings & Web Configurator
 
-Settings live in `/usr/data/spotify/lights.conf` (created automatically the first time you change a spectrum or lighting option):
+The easiest way to change settings is the built-in **Web Configurator** at `http://YOUR_K15_IP:15444` (works from any phone or PC on your home LAN, even with your Windows PC off). It runs inside `k15-spotbridge`'s existing event loop with no extra process and zero idle CPU, and lets you toggle UI options, tune lyric timing offset, control playback, scan Govee lights, rename aliases, pick color roles, or forget old lamps.
+
+All settings are stored in `/usr/data/spotify/lights.conf` (hot-reloaded automatically by both `k15-spotbridge` and `k15-spec`):
 
 ```ini
 knob_enable=1
@@ -119,6 +121,9 @@ govee_enable=1
 fft_curve=0
 auto_usb=0
 ambient_bg=0
+simple_default=0
+lyrics_offset=0
+web_enable=1
 ```
 
 | Key | Values |
@@ -129,6 +134,9 @@ ambient_bg=0
 | `fft_curve` | `0` = split bars, `1` = stereo curves |
 | `auto_usb` | `0` = manual open, `1` = auto-open USB Now Playing when a track starts playing |
 | `ambient_bg` | `0` = plain stock background, `1` = soft blurred album-art backdrop |
+| `simple_default` | `0` = full controls on USB open, `1` = open straight into Simple Lyrics view |
+| `lyrics_offset` | `-2000` to `+2000` ms fine-tune added to lyric cue timing |
+| `web_enable` | `1` = listen on TCP `15444` (default), `0` = disable the web configurator completely |
 
 When `auto_usb=1` is on, manually closing USB Now Playing keeps it closed through track skips, pauses, or quick reconnects; it only re-arms after playback stops for at least 1.5 seconds (or after an input switch).
 

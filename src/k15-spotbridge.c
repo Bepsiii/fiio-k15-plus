@@ -40,6 +40,7 @@
 #include "k15_fft.h"
 #include "k15_lights.h"
 #include "k15_version.h"
+#include "k15_web.h"
 
 #define STATE_PATH   "/tmp/k15-spotify.state"
 #define COVER_SRC    "/tmp/k15-spotify.state.jpg"
@@ -1169,6 +1170,9 @@ int main(int argc, char **argv) {
         lcfg_ino = lcfg_sb.st_ino;
     }
 
+    static k15_web_srv_t web_srv;
+    k15_web_init(&web_srv, lcfg.web_enable);
+
     spot_state_t st, prev_st, pushed_st;
     memset(&st, 0, sizeof(st));
     memset(&prev_st, 0, sizeof(prev_st));
@@ -1221,8 +1225,9 @@ int main(int argc, char **argv) {
     while (!g_quit) {
         int has_ui_sched = (prog_due_ms != 0 || clear_cover_due_ms != 0);
         int poll_ms = (led_fade_step > 0 || has_ui_sched) ? 28 : (pc_fft_sent == 1 ? 20 : 100);
-        struct pollfd pfds[5];
+        struct pollfd pfds[5 + 2 + K15_WEB_MAX_CLIENTS];
         int nfds = 0, ir_i = -1, srv_i = -1, pc_i = -1, ctl_i = -1, fft_i = -1;
+        int web_srv_i = -1, web_scan_i = -1, web_cli_i[K15_WEB_MAX_CLIENTS];
         if (ir_fd >= 0)     { ir_i  = nfds; pfds[nfds].fd = ir_fd;     pfds[nfds].events = POLLIN; nfds++; }
         if (pc_srv_fd >= 0) { srv_i = nfds; pfds[nfds].fd = pc_srv_fd; pfds[nfds].events = POLLIN; nfds++; }
         if (g_pc_fd >= 0)   {
@@ -1233,18 +1238,20 @@ int main(int argc, char **argv) {
         }
         if (pc_ctl_fd >= 0) { ctl_i = nfds; pfds[nfds].fd = pc_ctl_fd; pfds[nfds].events = POLLIN; nfds++; }
         if (pc_fft_fd >= 0) { fft_i = nfds; pfds[nfds].fd = pc_fft_fd; pfds[nfds].events = POLLIN; nfds++; }
+        nfds = k15_web_fill_poll(&web_srv, pfds, nfds, &web_srv_i, &web_scan_i, web_cli_i);
         if (nfds > 0) poll(pfds, (nfds_t)nfds, poll_ms);
         else          usleep((useconds_t)poll_ms * 1000u);
 
         uint64_t now = mono_ms();
 
         // Retry any optional listener socket that failed to open at startup
-        if ((pc_srv_fd < 0 || pc_ctl_fd < 0 || pc_fft_fd < 0) &&
+        if ((pc_srv_fd < 0 || pc_ctl_fd < 0 || pc_fft_fd < 0 || (lcfg.web_enable && web_srv.srv_fd < 0)) &&
             (now - last_sock_retry_ms >= 5000ULL)) {
             last_sock_retry_ms = now;
             if (pc_srv_fd < 0) pc_srv_fd = pc_open_tcp_listener();
             if (pc_ctl_fd < 0) pc_ctl_fd = pc_open_ctl_sock();
             if (pc_fft_fd < 0) pc_fft_fd = pc_open_fft_udp();
+            if (lcfg.web_enable && web_srv.srv_fd < 0) web_srv.srv_fd = k15_web_open_listener();
         }
 
         // 0. PC LAN sync accept, receive, outgoing flush, UDP FFT, and touchscreen control relay
@@ -1382,6 +1389,58 @@ int main(int argc, char **argv) {
                     if (!lcfg.govee_enable) cancel_govee_sync();
                     else want_govee_refresh = 1;
                 }
+                if (lcfg.web_enable != prev_lcfg.web_enable) {
+                    k15_web_set_enabled(&web_srv, lcfg.web_enable);
+                }
+            }
+        }
+
+        // 3c. Embedded zero-overhead HTTP configurator (TCP :15444)
+        {
+            k15_web_ctx_t wctx;
+            memset(&wctx, 0, sizeof(wctx));
+            wctx.input_mode = input_mode;
+            wctx.pc_connected = (g_pc_fd >= 0);
+            if (input_mode == 1) {
+                wctx.np_source = g_pc_source[0] ? g_pc_source : "Windows PC";
+                wctx.np_state  = g_pc_st.state;
+                wctx.np_title  = g_pc_st.title;
+                wctx.np_artist = g_pc_st.artist;
+                wctx.np_album  = g_pc_st.album;
+                wctx.np_format = g_pc_format;
+                wctx.np_rate_milli = g_pc_rate_milli;
+                wctx.np_lyrics = g_pc_lyrics;
+            } else {
+                wctx.np_source = "Spotify Connect";
+                wctx.np_state  = st.state;
+                wctx.np_title  = st.title;
+                wctx.np_artist = st.artist;
+                wctx.np_album  = st.album;
+                wctx.np_format = "44.1kHz / 24-bit";
+                wctx.np_rate_milli = 1000;
+                wctx.np_lyrics = 0;
+            }
+            const uint8_t *wc1 = stock_blue, *wc2 = stock_blue;
+            if (input_mode == 7 && active && g_spot_colors_valid) { wc1 = g_spot_c1; wc2 = g_spot_c2; }
+            else if (input_mode == 1 && pc_active && g_pc_colors_valid) { wc1 = g_pc_c1; wc2 = g_pc_c2; }
+            memcpy(wctx.c1, wc1, 3);
+            memcpy(wctx.c2, wc2, 3);
+
+            k15_web_act_t wact;
+            k15_web_service(&web_srv, pfds, web_srv_i, web_scan_i, web_cli_i, now, &lcfg, &wctx, &wact);
+            if (wact.cfg_changed) {
+                struct stat nsb;
+                if (stat(LIGHTS_CFG_PATH, &nsb) == 0) {
+                    lcfg_mtime = nsb.st_mtime;
+                    lcfg_ino = nsb.st_ino;
+                }
+            }
+            if (wact.want_led_refresh) want_led_refresh = 1;
+            if (wact.want_govee_cancel) cancel_govee_sync();
+            if (wact.want_govee_refresh) want_govee_refresh = 1;
+            if (wact.ctl_cmd[0]) {
+                if (input_mode == 1 && g_pc_fd >= 0) pc_send_cmd(wact.ctl_cmd);
+                else if (input_mode == 7 && active) send_spot_cmd(wact.ctl_cmd);
             }
         }
 
@@ -1633,6 +1692,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    k15_web_shutdown(&web_srv);
     cancel_govee_sync();
     if (tail.fp) fclose(tail.fp);
     if (ir_fd >= 0) close(ir_fd);

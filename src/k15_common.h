@@ -171,11 +171,15 @@ static inline int k15_lrc_parse_row(const char *row, uint32_t last_ms, k15_lrc_l
     return 1;
 }
 
-// Find the active synced lyric index for pos_ms (returns -1 before the first line).
-// Uses a 150 ms lead so lines snap crisply on the vocal downbeat.
-static inline int k15_lrc_find_idx(const k15_lrc_line_t *lines, int count, uint32_t pos_ms) {
+// Find the active synced lyric index for pos_ms with a 150 ms vocal downbeat lead
+// plus an optional signed user offset (-2000..+2000 ms). Returns -1 before line 0.
+static inline int k15_lrc_find_idx_offset(const k15_lrc_line_t *lines, int count,
+                                          uint32_t pos_ms, int offset_ms) {
     if (!lines || count <= 0) return -1;
-    uint32_t t = (pos_ms <= UINT32_MAX - 150u) ? (pos_ms + 150u) : UINT32_MAX;
+    int64_t t64 = (int64_t)pos_ms + 150 + (int64_t)offset_ms;
+    if (t64 < 0) t64 = 0;
+    if (t64 > (int64_t)UINT32_MAX) t64 = (int64_t)UINT32_MAX;
+    uint32_t t = (uint32_t)t64;
     if (t < lines[0].ms) return -1;
     int lo = 0, hi = count - 1, ans = 0;
     while (lo <= hi) {
@@ -188,6 +192,10 @@ static inline int k15_lrc_find_idx(const k15_lrc_line_t *lines, int count, uint3
         }
     }
     return ans;
+}
+
+static inline int k15_lrc_find_idx(const k15_lrc_line_t *lines, int count, uint32_t pos_ms) {
+    return k15_lrc_find_idx_offset(lines, count, pos_ms, 0);
 }
 
 #endif // K15_COMMON_H

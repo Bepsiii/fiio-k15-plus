@@ -15,6 +15,7 @@ Don't expose your K15 to untrusted networks or forward any of these ports to the
 | **Stock TCP 5555** | Stock FiiO network ADB (used by `deploy.ps1` / `deploy.sh`) |
 | **K15 TCP 15442** | Windows companion metadata, cover art, lyrics, and K15→PC transport commands |
 | **K15 UDP 15443** | On-demand stereo FFT bands (filtered to the active TCP peer IP) |
+| **K15 TCP 15444** | Embedded LAN web configurator (`POST` requires `X-K15: 1` CSRF header; set `web_enable=0` in `lights.conf` to disable) |
 | **Govee UDP 4001–4003** | Optional local LAN discovery, power status checks, and color updates |
 | **Unix `/tmp/k15-pc-ctl.sock`** | Local touch commands from `k15-spec` to `k15-spotbridge` (`0600`) |
 
