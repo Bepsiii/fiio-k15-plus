@@ -4,7 +4,7 @@
 
 Play Spotify straight on the FiiO K15 with your PC off, or upgrade USB DAC mode with album art, touch controls, and synced lyrics from Windows — plus a 50 fps stereo FFT visualiser, artwork-matched lighting, and a lightweight web configurator, all running in userspace without flashing firmware.
 
-![USB Now Playing with Northern Lights sample artwork, track details, seek bar and playback controls](docs/screenshots/usb-now-playing.png)
+![K15+ running on a FiiO K15 with album-art-matched knob LEDs and Govee room lighting](docs/screenshots/hero.jpg)
 
 **[Install guide](docs/INSTALL.md)** · [Features](#features) · [Screenshots](#screenshots) · [Quick start](#quick-start) · [Q&A](#qa) · [Troubleshooting](docs/GUIDE.md#troubleshooting) · [Technical reference](docs/TECHNICAL.md)
 
@@ -30,6 +30,12 @@ Play Spotify straight on the FiiO K15 with your PC off, or upgrade USB DAC mode 
 ## Screenshots
 
 Rendered with the v1.6.2 UI at the K15's native **1020 × 240** resolution using sample artwork, text, lighting, and audio data (on the real DAC, FiiO's live status bar sits across the top; the browser preview uses simulated readings).
+
+### USB Now Playing
+
+Drag the progress bar to seek, tap the third line to cycle between album, source app, and Windows mix format, or tap the cover art to switch to Simple lyrics mode.
+
+![USB Now Playing with Northern Lights sample artwork, track details, seek bar and playback controls](docs/screenshots/usb-now-playing.png)
 
 ### Simple mode
 
