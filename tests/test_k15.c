@@ -140,6 +140,12 @@ static int mut_disable_govee_ui(lights_cfg_t *f, void *ud) {
     return 0;
 }
 
+static int mut_toggle_simple(lights_cfg_t *f, void *ud) {
+    (void)ud;
+    f->simple_default ^= 1;
+    return 0;
+}
+
 static void test_lights_cfg_transact(void) {
     char path[128];
     snprintf(path, sizeof(path), "/tmp/k15-test-cfg-%ld.conf", (long)getpid());
@@ -190,7 +196,7 @@ static void test_lights_cfg_transact(void) {
     // Failed write to non-existent directory preserves caller's in-memory cfg untouched
     lights_cfg_t before_fail = b;
     CHECK(lights_cfg_transact_path(&b, "/nonexistent-k15-dir/lights.conf",
-                                   mut_set_simple, NULL, &ch) < 0);
+                                   mut_toggle_simple, NULL, &ch) < 0);
     CHECK(memcmp(&before_fail, &b, sizeof(b)) == 0);
 
     unlink(path);
