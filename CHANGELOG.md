@@ -2,7 +2,7 @@
 
 [Home](README.md) · [User guide](docs/GUIDE.md) · [GitHub tags](https://github.com/Bepsiii/fiio-k15-plus/tags)
 
-## v1.6.2
+## [v1.6.2](https://github.com/Bepsiii/fiio-k15-plus/compare/v1.6.1...v1.6.2)
 
 - **Unified live config reloads:** File edits, browser saves, and background discovery now apply runtime state changes through one shared path, and disabling `web_enable=0` cleanly closes both the listener and any open web clients.
 - **Safer config read handling:** Transient `lights.conf` read errors keep the last good settings and retry instead of resetting to defaults (defaults are only written when the file doesn't exist yet).
